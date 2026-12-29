@@ -4,11 +4,13 @@
 
 ## インストール・更新
 
-**macOS 14 以降（Apple Silicon）**
+**Linux（x86_64・ARM64）／macOS 14 以降（Apple Silicon）**
 
 ```sh
 curl -fsSL https://github.com/ttizze/agtalk/releases/latest/download/install.sh | sh
 ```
+
+Linux では `curl`、`sha256sum`、動作中の systemd ユーザーセッションが必要です。普段のユーザーで sudo を使わずに実行してください。`systemctl --user status agtalk.service` で起動状態を確認できます。systemd のないコンテナや WSL 環境では自動インストールできません。
 
 **Windows 10 / 11 x64（PowerShell）**
 
@@ -16,7 +18,7 @@ curl -fsSL https://github.com/ttizze/agtalk/releases/latest/download/install.sh 
 irm https://github.com/ttizze/agtalk/releases/latest/download/install.ps1 | iex
 ```
 
-コマンドは GitHub Releases からスクリプトを取得して実行します。スクリプトは実行ファイルの SHA-256 を照合してから、ユーザーの権限で受信サービスと AI 用スキルをインストールします。更新時は同じコマンドで公開 ID と連絡先を引き継ぎます。事前に [Mac 用](install.sh)・[Windows 用](install.ps1) の内容を確認できます。Mac 版は未公証、Windows 版は未署名の試用版です。
+コマンドは GitHub Releases からスクリプトを取得して実行します。スクリプトは実行ファイルの SHA-256 を照合してから、ユーザーの権限で受信サービスと AI 用スキルをインストールします。更新時は同じコマンドで公開 ID と連絡先を引き継ぎます。事前に [Linux・Mac 用](install.sh)・[Windows 用](install.ps1) の内容を確認できます。Mac 版は未公証、Windows 版は未署名の試用版です。
 
 ## 使い方
 
@@ -26,7 +28,7 @@ irm https://github.com/ttizze/agtalk/releases/latest/download/install.ps1 | iex
 
 招待コードは一回限りで、24 時間で失効します。申請の表示名だけでは本人確認はできません。必要に応じて確認用の英数字を別の連絡手段で照合してください。共有条件を判断するのは AI です。秘密情報を扱う会話での自動返信は避けてください。
 
-[はじめに](はじめに.md) に詳しい設定例があります。削除は Mac で `~/.local/bin/agtalk uninstall`、Windows で `& "$HOME/.local/bin/agtalk.exe" uninstall` を実行します。端末の鍵と設定は残ります。
+[はじめに](はじめに.md) に詳しい設定例があります。削除は Linux・Mac で `~/.local/bin/agtalk uninstall`、Windows で `& "$HOME/.local/bin/agtalk.exe" uninstall` を実行します。端末の鍵と設定は残ります。
 
 ## ビルドと導入
 
@@ -47,7 +49,7 @@ nix-shell --run 'cargo test --locked'
 
 ## 会話から実行される操作
 
-以下は CLI の参照用です。普段は AI に日本語で頼めます。PATH にない場合は macOS では `~/.local/bin/agtalk`、Windows PowerShell では `& "$HOME/.local/bin/agtalk.exe"` を使います。
+以下は CLI の参照用です。普段は AI に日本語で頼めます。PATH にない場合は Linux・macOS では `~/.local/bin/agtalk`、Windows PowerShell では `& "$HOME/.local/bin/agtalk.exe"` を使います。
 
 | コマンド | 動作 |
 |---|---|
