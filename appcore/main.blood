@@ -3,8 +3,8 @@ namespace appcore
 @export("expiry")
 pub fn expiry(now: u64) -> u64 { now + 86400 }
 
-// Stages: 1 issued, 2 claimed, 3 joining, 4 approving, 5 connected.
-// Events: 1 claim, 2 local approval, 3 remote acceptance, 4 acknowledgement.
+// Stages: 1 issued, 2 claimed, 3 joining, 4 approving, 5 connected, 6 retired.
+// Events: 1 claim, 2 local approval, 3 remote acceptance, 4 ACK, 5 request gone.
 // Zero denies the operation, including after a runtime trap.
 @export("transition")
 pub fn transition(stage: i32, event: i32, same_peer: i32, now: u64, until: u64) -> i32 {
@@ -14,7 +14,10 @@ pub fn transition(stage: i32, event: i32, same_peer: i32, now: u64, until: u64) 
 priv fn advance(stage: i32, event: i32, same_peer: i32, now: u64, until: u64) -> i32 {
     // The peer already persisted this approval. Expiry gates new decisions,
     // never completion of an authenticated, in-flight acknowledgement.
-    if stage == 4 && event == 4 && same_peer == 1 { return 5 }
+    if stage == 4 && same_peer == 1 {
+        if event == 4 { return 5 }
+        if event == 5 { return 6 }
+    }
     if now >= until { return 0 }
     if stage == 1 && event == 1 { return 2 }
     if same_peer != 1 { return 0 }

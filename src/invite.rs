@@ -17,6 +17,18 @@ use std::{
 
 const PREFIX: &str = "agtalk://invite/";
 const PAIR_TIMEOUT: u64 = 35;
+
+#[derive(Debug)]
+pub struct RequestGone;
+
+impl std::fmt::Display for RequestGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer no longer has this request; issue a new invitation")
+    }
+}
+
+impl std::error::Error for RequestGone {}
+
 #[derive(clap::Subcommand)]
 pub enum Action {
     /// Issue a single-use invitation for this conversation.
@@ -234,15 +246,22 @@ impl Action {
                     p.stage = Stage::Approving;
                     Ok((p.token, id))
                 })?;
-                control(home, own, &format!("pair {name}"), PAIR_TIMEOUT)
-                    .await
-                    .context("approval not confirmed; retry approve when peer is online")?;
+                let receipt = control(home, own, &format!("pair {name}"), PAIR_TIMEOUT).await;
+                if receipt.as_ref().is_err_and(|e| !e.is::<RequestGone>()) {
+                    return receipt
+                        .context("approval not confirmed; retry approve when peer is online");
+                }
                 book::update(home, |s| {
                     let p = s.pending.remove(&name).context("unknown request")?;
                     ensure!(p.token == token, "request changed");
+                    if receipt.is_err() {
+                        return p.check(5, peer, 6);
+                    }
                     p.check(4, peer, 5)?;
                     p.connect(s, own, name)
                 })?;
+                // Commit removal before reporting the negative receipt to the caller.
+                receipt?;
                 println!("Connected");
             }
         }
@@ -282,13 +301,14 @@ pub fn receive(
     let note = book::update(home, |s| {
         let Some((name, p)) = s.pending.iter_mut().find(|(_, p)| p.token == packet.token) else {
             // A lost acknowledgement may cause the same authenticated approval to arrive twice.
-            ensure!(
-                packet.accept
-                    && s.contacts
-                        .values()
-                        .any(|c| c.id == peer && c.links.contains_key(&channel(&packet.token))),
-                "unknown invitation"
-            );
+            ensure!(packet.accept, "unknown invitation");
+            if !s
+                .contacts
+                .values()
+                .any(|c| c.id == peer && c.links.contains_key(&channel(&packet.token)))
+            {
+                return Err(RequestGone.into());
+            }
             return Ok(None);
         };
         let name = name.clone();

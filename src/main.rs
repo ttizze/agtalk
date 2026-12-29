@@ -257,8 +257,11 @@ async fn send_frame(conn: &iroh::endpoint::Connection, body: &str) -> Result<()>
     let (mut tx, mut rx) = conn.open_bi().await?;
     tx.write_all(body.as_bytes()).await?;
     tx.finish()?;
-    ensure!(rx.read_to_end(8).await? == b"ok", "delivery rejected");
-    Ok(())
+    match rx.read_to_end(8).await?.as_slice() {
+        b"ok" => Ok(()),
+        b"gone" if body.starts_with("pair ") => Err(invite::RequestGone.into()),
+        _ => anyhow::bail!("delivery rejected"),
+    }
 }
 
 struct Listener {
@@ -280,11 +283,17 @@ impl Listener {
             timeout(Duration::from_secs(5), rx.read_to_end(FRAME_LIMIT)).await??,
         )?;
         let mut attached = false;
+        let mut receipt: &[u8] = b"ok";
         if let Some(cmd) = body.strip_prefix("pair ") {
-            if id == self.controller {
-                invite::forward(&self.home, &self.ep, self.direct, cmd).await?;
+            let result = if id == self.controller {
+                invite::forward(&self.home, &self.ep, self.direct, cmd).await
             } else {
-                invite::receive(&self.home, self.ep.id(), id, self.direct, cmd)?;
+                invite::receive(&self.home, self.ep.id(), id, self.direct, cmd)
+            };
+            match result {
+                Ok(()) => {}
+                Err(e) if e.is::<invite::RequestGone>() => receipt = b"gone",
+                Err(e) => return Err(e),
             }
         } else if id == self.controller {
             let book = book::load(&self.home)?.contacts;
@@ -347,7 +356,7 @@ impl Listener {
                 }
             }
         }
-        tx.write_all(b"ok").await?;
+        tx.write_all(receipt).await?;
         tx.finish()?;
         if !attached {
             conn.closed().await;

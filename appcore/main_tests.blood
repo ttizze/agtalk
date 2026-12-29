@@ -7,14 +7,14 @@ priv struct Pair {
     issuer: i32 = 1,
     first: i32 = 0,
     approved: i32 = 0,
-    guest: i32 = 0,
+    guest: i32 = 0, // -1 withdrawn, 0 waiting, otherwise connected peer
     now: u64 = 0,
     violation: bool = false,
 }
 
 @derive(Copy)
 priv enum Attempt {
-    Claim(i32), Approve(i32), Accept(i32), Ack(i32), Cancel, Tick,
+    Claim(i32), Approve(i32), Accept(i32), Ack(i32), Cancel, Withdraw, Tick,
 }
 
 @derive(Copy)
@@ -33,6 +33,7 @@ impl verify.Model<Pair, Attempt> for Pairing {
             out.push(.Ack(peer))
         }
         out.push(.Cancel)
+        out.push(.Withdraw)
         out.push(.Tick)
     }
 
@@ -40,6 +41,11 @@ impl verify.Model<Pair, Attempt> for Pairing {
         let next = s
         match a {
             .Tick => { if s.now < 2 { next.now += 1 } },
+            .Withdraw => {
+                if s.first != 0 && s.guest == 0 && s.now == 0 && s.issuer != 0 {
+                    next.guest = -1
+                }
+            },
             .Cancel => {
                 if s.issuer == 1 || s.issuer == 2 {
                     next.issuer = 0
@@ -67,16 +73,18 @@ impl verify.Model<Pair, Attempt> for Pairing {
                 }
             },
             .Ack(p) => {
-                if s.guest == p {
-                    let result = advance(s.issuer, 4, if s.first == p { 1 } else { 0 }, s.now, 1)
+                if s.guest == p || s.guest == -1 {
+                    let event = if s.guest == -1 { 5 } else { 4 }
+                    let result = advance(s.issuer, event, if s.first == p { 1 } else { 0 }, s.now, 1)
                     if result != 0 { next.issuer = result }
                 }
             },
         }
-        if (s.now >= 1 || s.issuer == 0 || s.issuer == 5) &&
+        if (s.now >= 1 || s.issuer == 0 || s.issuer >= 5) &&
             (next.first != s.first || next.approved != s.approved || next.guest != s.guest ||
              (next.issuer != s.issuer && next.issuer != 0 &&
-              !(s.issuer == 4 && s.guest == s.approved && s.guest != 0 && next.issuer == 5))) {
+              !(s.issuer == 4 && s.guest == s.approved && s.guest > 0 && next.issuer == 5) &&
+              !(s.issuer == 4 && s.guest == -1 && next.issuer == 6))) {
             next.violation = true
         }
         .Some(next)
@@ -85,11 +93,15 @@ impl verify.Model<Pair, Attempt> for Pairing {
     fn check(_m: Self, s: Pair, mut broken: Vec<verify.FailureId>) {
         // Once the guest has committed, delivery of its ACK must still finish
         // the issuer's pending approval, even across a clock tick.
-        if s.guest != 0 && s.issuer != 5 && advance(s.issuer, 4, 1, s.now, 1) != 5 {
+        if s.guest > 0 && s.issuer != 5 && advance(s.issuer, 4, 1, s.now, 1) != 5 {
             broken.push(verify.FailureId.invariant("ack", .Custom("stranded guest")))
         }
+        if s.guest == -1 && s.issuer == 4 && advance(4, 5, 1, s.now, 1) != 6 {
+            broken.push(verify.FailureId.invariant("withdraw", .Custom("blocked reissue")))
+        }
         if s.violation || (s.approved != 0 && s.approved != s.first) ||
-            (s.guest != 0 && s.guest != s.approved) || (s.issuer == 5 && s.guest == 0) {
+            (s.guest > 0 && s.guest != s.approved) || (s.issuer == 5 && s.guest <= 0) ||
+            (s.issuer == 6 && s.guest != -1) {
             broken.push(verify.FailureId.invariant("consent", .Custom("single approved peer")))
         }
     }
@@ -100,28 +112,28 @@ test "two claimants, cancellation, expiry, acceptance and ACK retries" {
     let result = spec.try_explore(.{ name: "pairing" })
     result.verdict.assert_proved()
     // A guard against accidentally omitting a contender or an entire branch.
-    assert result.verdict is .Proved { stats: .Graph { states: 36, edges: 360, depth: 7, .. } }
+    assert result.verdict is .Proved { stats: .Graph { states: 60, edges: 660, depth: 7, .. } }
 }
 
-// Rows are stages (including revoked and connected), columns are events 1..4.
+// Rows are stages (including revoked, connected and retired), columns are events 1..5.
 // With an unbound sender only an initial claim can succeed.
 test "all stage, event, identity and expiry classes" {
     assert expiry(1) == 86401
     let allowed = [
-        [0i32, 0, 0, 0],
-        [2i32, 0, 0, 0],
-        [2i32, 4, 0, 0],
-        [0i32, 0, 5, 0],
-        [0i32, 4, 0, 5],
-        [0i32, 0, 0, 0],
+        [0i32, 0, 0, 0, 0],
+        [2i32, 0, 0, 0, 0],
+        [2i32, 4, 0, 0, 0],
+        [0i32, 0, 5, 0, 0],
+        [0i32, 4, 0, 5, 6],
+        [0i32, 0, 0, 0, 0],
+        [0i32, 0, 0, 0, 0],
     ]
-    for stage in 0..6 {
-        for column in 0..4 {
+    for stage in 0..7 {
+        for column in 0..5 {
             for peer in [0i32, 1i32] {
                 for now in 0..3 {
-                    let expected = if stage == 4 && column == 3 && peer == 1 {
-                        5
-                    } else if now == 0 && (stage == 1 || peer == 1) {
+                    let receipt = stage == 4 && column >= 3
+                    let expected = if (now == 0 || receipt) && (stage == 1 || peer == 1) {
                         allowed[stage][column]
                     } else { 0 }
                     assert transition(stage.to_i32(), column.to_i32() + 1, peer, now, 1) == expected

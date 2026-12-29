@@ -1,0 +1,29 @@
+namespace appcore
+
+test "randomized time windows and peer binding" {
+    verify.property(seed: 7091, trials: 10000) { mut t =>
+        let now = t.uint_span(0, 4102444800)
+        let end = expiry(now)
+        let elapsed = t.uint_span(0, 172800)
+        let peer = t.pick(2).to_i32()
+        let expected = if elapsed < 86400 && peer == 1 { 4 } else { 0 }
+        end == now + 86400 && transition(2, 2, peer, now + elapsed, end) == expected &&
+            transition(4, 4, peer, now + elapsed, end) == peer * 5
+    }
+}
+
+test "arbitrary link counts cannot change session routing" {
+    verify.property(seed: 942, trials: 10000) { mut t =>
+        let count = t.uint_span(2, 2147483647).to_i32()
+        route(0, 0, 0, 1, count) == 0 && route(1, 0, 0, 1, count) == 0 &&
+            route(1, 1, 1, 0, count) == 0
+    }
+}
+
+test "random payload lengths and sharing limits" {
+    verify.property(seed: 726, trials: 10000) { mut t =>
+        let n = t.uint_span(1, 65536)
+        (message(1, 0, 0, n, 0, 0) == 1) == (n <= 16384) &&
+            (share(n, 0, 0) == 1) == (n <= 4096)
+    }
+}

@@ -430,9 +430,30 @@ echo '{"session_id":"design","response":"{\"reply\":\"approved summary\"}"}'
 }
 
 #[cfg(unix)]
+fn join(d: &Device, code: &str) -> bool {
+    use std::io::Write;
+    let mut child = d
+        .cli()
+        .env("T3CODE_THREAD_ID", "guest")
+        .args(["join", "alice"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(code.as_bytes())
+        .unwrap();
+    child.wait().unwrap().success()
+}
+
+#[cfg(unix)]
 #[test]
 fn invite_binds_only_after_local_approval() {
-    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let [a, b, c] = devices();
     for d in [&a, &b, &c] {
         let mock = d.dir.path().join("mock");
@@ -444,24 +465,6 @@ fn invite_binds_only_after_local_approval() {
     let _third = c.start();
     let run = |d: &Device, session: &str, args: &[&str]| {
         success(d.cli().env("T3CODE_THREAD_ID", session).args(args))
-    };
-    let join = |d: &Device, code: &str| {
-        let mut child = d
-            .cli()
-            .env("T3CODE_THREAD_ID", "guest")
-            .args(["join", "alice"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(code.as_bytes())
-            .unwrap();
-        child.wait().unwrap().success()
     };
     let code = run(
         &a,
@@ -517,4 +520,44 @@ fn invite_binds_only_after_local_approval() {
     let revoked = run(&a, "owner", &["invite", "carol"]);
     run(&a, "owner", &["cancel", "carol"]);
     assert!(!join(&c, &revoked));
+}
+
+#[cfg(unix)]
+#[test]
+fn reissue_after_guest_cancelled_before_approval() {
+    let [a, b] = devices();
+    let _issuer = a.start();
+    let _guest = b.start();
+    let owner = || {
+        let mut cmd = a.cli();
+        cmd.env("T3CODE_THREAD_ID", "owner");
+        cmd
+    };
+    let code = success(owner().args(["invite", "bob"]));
+    assert!(join(&b, &code));
+    success(
+        b.cli()
+            .env("T3CODE_THREAD_ID", "guest")
+            .args(["cancel", "alice"]),
+    );
+    let failed = owner()
+        .args(["approve", "bob", &b.id[..12]])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("issue a new invitation"));
+    assert!(a.ok(&["contacts"]).is_empty() && b.ok(&["contacts"]).is_empty());
+    assert!(success(owner().arg("requests")).is_empty());
+    let fresh = success(owner().args(["invite", "bob"]));
+    assert_ne!(fresh, code);
+    assert!(join(&b, &fresh));
+    // An unavailable listener is not evidence that the guest withdrew.
+    drop(_issuer);
+    fs::remove_file(a.dir.path().join("port")).unwrap();
+    rejected(owner().args(["approve", "bob", &b.id[..12]]));
+    assert!(success(owner().arg("requests")).contains("bob Approving"));
+    let _restarted = a.start();
+    success(owner().args(["approve", "bob", &b.id[..12]]));
+    assert!(a.ok(&["contacts"]).contains(&b.id));
+    assert!(b.ok(&["contacts"]).contains(&a.id));
 }
