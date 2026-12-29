@@ -1,4 +1,4 @@
-use crate::{ALPN, FRAME_LIMIT, book, local_endpoint, send_frame};
+use crate::{FRAME_LIMIT, book, connect_local, link, send_frame};
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, endpoint::Connection};
 use serde_json::Value;
@@ -37,7 +37,7 @@ impl Chats {
 }
 
 #[derive(
-    Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Clone, Copy, clap::ValueEnum,
+    Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, Clone, Copy, clap::ValueEnum,
 )]
 pub enum Agent {
     Claude,
@@ -103,9 +103,11 @@ impl Agent {
                 }
             }
         }
-        c.env_remove("T3CODE_THREAD_ID")
-            .env_remove("CODEX_THREAD_ID")
-            .stdin(Stdio::piped())
+        // The agent must identify itself, not the conversation that started this process.
+        for name in link::SESSIONS.iter().chain([&link::CLAUDE_CODE]) {
+            c.env_remove(name);
+        }
+        c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
         c
@@ -193,14 +195,11 @@ pub async fn run(
         .context("unknown contact")?
         .id;
     let executable = agent.executable()?;
-    let (ep, addr) = local_endpoint(home, id).await?;
-    let conn = timeout(Duration::from_secs(5), async {
-        let c = ep.connect(addr, ALPN).await?;
-        send_frame(&c, &format!("chat {peer}")).await?;
-        Ok::<_, anyhow::Error>(c)
-    })
-    .await
-    .context("listener unavailable")??;
+    let (ep, conn) = connect_local(home, id).await?;
+    let attach = format!("chat {peer}");
+    timeout(Duration::from_secs(5), send_frame(&conn, &attach))
+        .await
+        .context("no acknowledgement from listener")??;
     let (queue, mut inbox) = mpsc::channel(16);
     let local = queue.clone();
     std::thread::spawn(move || {

@@ -18,7 +18,7 @@ Linux では `curl`、`sha256sum`、動作中の systemd ユーザーセッシ�
 irm https://github.com/ttizze/agtalk/releases/latest/download/install.ps1 | iex
 ```
 
-コマンドは GitHub Releases からスクリプトを取得して実行します。スクリプトは実行ファイルの SHA-256 を照合してから、ユーザーの権限で受信サービスと AI 用スキルをインストールします。更新時は同じコマンドで公開 ID と連絡先を引き継ぎます。事前に [Linux・Mac 用](install.sh)・[Windows 用](install.ps1) の内容を確認できます。Mac 版は未公証、Windows 版は未署名の試用版です。
+コマンドは GitHub Releases からスクリプトを取得して実行します。スクリプトは実行ファイルの SHA-256 を照合してから、ユーザーの権限で受信サービスと AI 用スキルをインストールします。更新時は同じコマンドで公開 ID と連絡先を引き継ぎます。事前に [Linux・Mac 用](install.sh)・[Windows 用](install.ps1) の内容を確認できます。Mac 版は署名済みで未公証、Windows 版は未署名の試用版です。
 
 ## 使い方
 
@@ -33,10 +33,20 @@ irm https://github.com/ttizze/agtalk/releases/latest/download/install.ps1 | iex
 ## ビルドと導入
 
 ```sh
-nix-shell --run 'cargo run --locked -- install'
+nix-shell --run 'cargo run --release --locked -- install'
 ```
 
-Rust 環境だけなら `cargo run --locked -- install` で導入できます。バイナリにはスキルも含まれます。インストール先はユーザーの `~/.local/bin` です。macOS の launchd、Linux の systemd ユーザーサービス、Windows のログイン時起動に対応します。Codex、Claude Code、Gemini CLI のスキルを配置します。既存の試用版から更新するときも同じ手順です。
+Mac では、署名していないビルドは入れ直すたびに別のアプリとして扱われ、ローカルネットワークの使用許可を聞き直されることがあります。Developer ID 証明書がある場合は、次の手順で署名してから導入します。公開版の Mac 用ファイルにも同じ署名を付けます。cargo を実行すると署名前のファイルに戻るため、署名後は直接起動してください。
+
+```sh
+nix-shell --run 'cargo build --release --locked'
+codesign --force --timestamp --options runtime --identifier app.agtalk --sign 'Developer ID Application' target/release/agtalk
+target/release/agtalk install
+```
+
+Nix では Cargo.lock のハッシュで検証した iroh に [待機中の負荷を減らす修正](patches/iroh-idle.patch) を適用します。修正前の iroh は約25秒ごとに全リレーへ接続し直します。修正後は接続中の診断結果を再利用し、全リレーの診断は起動時、回線の切り替え時、6時間ごとに行います。HTTPS での診断は、UDP での診断で足りないときだけ行います。使用中のリレーが応答しなくなった場合は、約1分で別のリレーへ切り替えます。UDP が通らない回線では診断が5分間隔になり、切り替えに最大で約10分かかります。nix-shell が `.cargo/config.toml` に適用先を書き出すので、同じ作業ツリーなら別のツールチェーンでのビルドにも反映されます。
+
+Rust 環境だけなら `cargo run --release --locked -- install` で導入できます。この場合、上記の iroh 修正は適用されません。バイナリにはスキルも含まれます。インストール先はユーザーの `~/.local/bin` です。macOS の launchd、Linux の systemd ユーザーサービス、Windows のログイン時起動に対応します。macOS と Linux のサービスにはインストール時の PATH を設定します。Node.js の場所を変えて AI の CLI が起動しなくなったときは、インストールし直してください。Codex、Claude Code、Gemini CLI のスキルを配置します。既存の試用版から更新するときも同じ手順です。
 
 ## Blood のアプリロジック
 
@@ -77,7 +87,7 @@ nix-shell --run 'cargo test --locked'
 
 端末の公開 ID と共通のリンク名で配送先を決めます。招待時は自動でリンク名を割り当てます。公開 ID を手動で交換した場合の既定値は main です。相手の呼び名は各自で決められます。登録した会話の ID、作業ディレクトリ、共有条件はローカルの連絡先に記録します。agtalk はこれらを通信の宛先情報として相手に送りません。
 
-ホストから T3CODE_THREAD_ID、CLAUDE_SESSION_ID、GEMINI_SESSION_ID、CODEX_THREAD_ID を取得します。取得できない場合の例は `agtalk link 田中 PUBLIC_ID --agent claude --session SESSION_ID` です。実際の作業ディレクトリで実行してください。端末からスレッドを識別できず複数のリンクがある場合は `--channel 見積` などの指定が必要です。
+ホストから T3CODE_THREAD_ID、CLAUDE_SESSION_ID、GEMINI_SESSION_ID、CODEX_THREAD_ID を取得します。どれもない場合は、Claude Code が自動で設定する CLAUDE_CODE_SESSION_ID を使います。取得できない場合の例は `agtalk link 田中 PUBLIC_ID --agent claude --session SESSION_ID` です。実際の作業ディレクトリで実行してください。端末からスレッドを識別できず複数のリンクがある場合は `--channel 見積` などの指定が必要です。
 
 T3 Code は thread send、対応する Codex 実行ファイルは queue --resume を使用します。キューへの登録後に再開できない場合があります。Claude Code、Gemini CLI、Windows の Codex の cmd 版は保存済みの会話を同じプロジェクトで再開します。ログイン状況、CLI のバージョンやセッションロックに依存します。共有ルールの判断は AI によるもので、機密情報の遮断を保証しません。バックグラウンド再開時は同じ会話 ID が確認できた場合だけ、許可したリンクの構造化された回答を送り返します。T3 と Codex キューではスキルが共有条件を確認して回答します。
 
@@ -89,9 +99,9 @@ T3 Code は thread send、対応する Codex 実行ファイルは queue --resum
 
 v0.1.1 以降は、参加側が期限内に承認を保存すれば、その確認応答が招待期限をまたいでも、招待側は通信の待機中に同じ相手との接続を確定できます。期限後の新規申請や承認は拒否します。確認応答が届かずタイムアウトした場合は、期限内に同じ申請を再承認してください。すでに期限が切れて片側にだけ連絡先が残った場合は、その接続を解除して再招待してください。
 
-既定では iroh の公開探索サービスと暗号化リレーを使い、可能なら直接接続します。第三者には接続情報が見え、AI サービスには平文が渡ります。公開サービスを使わない場合は両者とも `agtalk install --direct --port 4810` で導入し、ID に相手の到達可能なアドレスを `PUBLIC_ID@192.168.1.20:4810` の形で加えます。
+既定では iroh の公開探索サービスと暗号化リレーを使い、可能なら直接接続します。ルーターへのポート開放要求（UPnP など）は行いません。第三者には接続情報が見え、AI サービスには平文が渡ります。公開サービスを使わない場合は両者とも `agtalk install --direct --port 4810` で導入し、ID に相手の到達可能なアドレスを `PUBLIC_ID@192.168.1.20:4810` の形で加えます。
 
-受信側が処理を受け付けた時点で送信成功となります。AI の処理完了や回答を保証しません。待ち行列はメモリ上にあり、再起動時の再送はありません。本文は16 KiB、共有条件は4096バイトまで。ユーザー別のデータ領域にある agtalk フォルダは秘密鍵を含むため共有しないでください。
+受信側が処理を受け付けた時点で送信成功となります。AI の処理完了や回答を保証しません。同じ会話への着信は届いた順に1件ずつ、別の会話への着信は並行して処理します。待ち行列はメモリ上にあり、再起動時の再送はありません。本文は16 KiB、共有条件は4096バイトまで。ユーザー別のデータ領域にある agtalk フォルダは秘密鍵を含むため共有しないでください。
 
 ```sh
 nix-shell --run 'cargo test --locked && cargo clippy --locked --all-targets -- -D warnings'

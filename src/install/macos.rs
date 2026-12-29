@@ -1,6 +1,6 @@
 use super::{Layout, remove, replace};
 use anyhow::{Context, Result, ensure};
-use std::{path::PathBuf, process::Command};
+use std::{env, path::PathBuf, process::Command};
 
 const LABEL: &str = "app.agtalk.receiver";
 fn path(layout: &Layout) -> PathBuf {
@@ -34,10 +34,14 @@ pub fn check_available(layout: &Layout) -> Result<()> {
 pub fn start(layout: &Layout, args: &[String]) -> Result<()> {
     let file = path(layout);
     let mut bytes = Vec::new();
+    // launchd's own PATH lacks the runtimes that npm-installed agent CLIs start with.
+    let path_env = env::var_os("PATH").unwrap_or_default();
     plist::to_writer_xml(
         &mut bytes,
         &serde_json::json!({
-            "Label":LABEL,"ProgramArguments":args,"RunAtLoad":true,"KeepAlive":true,"ThrottleInterval":10
+            "Label":LABEL,"ProgramArguments":args,
+            "EnvironmentVariables":{"PATH":path_env.to_string_lossy()},
+            "RunAtLoad":true,"KeepAlive":true,"ThrottleInterval":10
         }),
     )?;
     replace(&file, &bytes)?;

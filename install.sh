@@ -11,15 +11,15 @@
                 exit 1
             fi
             asset=agtalk-macos-arm64
-            sha=c0b6354ca570421f31b0651e204ffb7cf6f1cbd1cd5a956609bf7a429f5b617f
+            sha=651f7f1da7a9256d26da9d7e2b8ed6f0f1b99ccde7d8eabfd8841cd3c1ad6120
             ;;
         Linux-x86_64|Linux-amd64)
             asset=agtalk-linux-x64
-            sha=60d2b8e696063f5d371c92c67437b6b35b4aeaa1dbc6e580497aaded8cdd248b
+            sha=10bdbddc00289dc6e12b52ab32603d637c9d79582e6e0d7f69333c9e83e35197
             ;;
         Linux-aarch64|Linux-arm64)
             asset=agtalk-linux-arm64
-            sha=2929af81deb571635d056334a0946cd6e8d3838ccce70ff4ed61c0b98409b75f
+            sha=6b0b634cafa17882d88464d245df506ffc1b16e7ebbf85f2fcaa08c4f050ab62
             ;;
         *)
             echo "Unsupported system: $os $arch" >&2
@@ -34,7 +34,7 @@
     dir=$(mktemp -d "$HOME/.agtalk-install.XXXXXXXX")
     trap 'rm -f "$dir/agtalk"; rmdir "$dir"' EXIT
     cd "$dir"
-    url=https://github.com/ttizze/agtalk/releases/download/v0.1.2/$asset
+    url=https://github.com/ttizze/agtalk/releases/download/v0.1.3/$asset
     curl -qfsSL --proto '=https' --retry 2 "$url" -o agtalk
     if [ "$os" = Linux ]; then
         echo "$sha  agtalk" | sha256sum -c -

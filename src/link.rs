@@ -4,9 +4,26 @@ use crate::{
     chat::Agent,
 };
 use anyhow::{Context, Result, ensure};
-use iroh::EndpointId;
+use iroh::{Endpoint, EndpointId};
 use serde::{Deserialize, Serialize};
-use std::{env, path::PathBuf};
+use std::{
+    collections::HashMap,
+    env,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
+use tokio::{sync::mpsc, time::timeout};
+
+/// Variables that identify the current conversation, in the order the core ranks the hosts.
+pub const SESSIONS: [&str; 4] = [
+    "T3CODE_THREAD_ID",
+    "CLAUDE_SESSION_ID",
+    "GEMINI_SESSION_ID",
+    "CODEX_THREAD_ID",
+];
+/// Claude Code sets this for everything it starts, including other agents.
+pub const CLAUDE_CODE: &str = "CLAUDE_CODE_SESSION_ID";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Host {
@@ -20,7 +37,7 @@ enum Host {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
     host: Host,
-    pub session: String,
+    session: String,
     pub share: Option<String>,
 }
 
@@ -45,14 +62,15 @@ pub fn t3_thread() -> Result<Option<String>> {
     Ok(current()?.and_then(|(agent, id)| agent.is_none().then_some(id)))
 }
 
-pub fn current() -> Result<Option<(Option<Agent>, String)>> {
-    let ids = [
-        "T3CODE_THREAD_ID",
-        "CLAUDE_SESSION_ID",
-        "GEMINI_SESSION_ID",
-        "CODEX_THREAD_ID",
-    ]
-    .map(|k| env::var(k).ok());
+/// A conversation on this device: its host, where `None` is T3, and session ID.
+pub type Session = (Option<Agent>, String);
+
+pub fn current() -> Result<Option<Session>> {
+    let mut ids = SESSIONS.map(|k| env::var(k).ok());
+    // An inherited session must not hide the agent that is actually running.
+    if ids.iter().all(Option::is_none) {
+        ids[1] = env::var(CLAUDE_CODE).ok();
+    }
     let [a, b, c, d] = ids.each_ref().map(|v| v.is_some() as i32);
     let host: i32 = crate::core::decide("host", (a, b, c, d))?;
     if host == 0 {
@@ -148,7 +166,7 @@ impl Link {
             !peer
                 .links
                 .values()
-                .any(|l| l.session == self.session && l.agent() == self.agent()),
+                .any(|l| l.conversation() == self.conversation()),
             "this thread is already linked to that contact"
         );
         peer.clear_legacy_routes();
@@ -156,11 +174,12 @@ impl Link {
         Ok(())
     }
 
-    pub fn agent(&self) -> Option<Agent> {
-        match self.host {
+    pub fn conversation(&self) -> Session {
+        let agent = match self.host {
             Host::T3 => None,
             Host::Cli { agent, .. } => Some(agent),
-        }
+        };
+        (agent, self.session.clone())
     }
     fn prompt(&self, name: &str, channel: &str, msg: &Message, mode: i32) -> String {
         let header = format!(
@@ -280,7 +299,7 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    fn authorized(&self, home: &std::path::Path) -> Result<book::Contact> {
+    fn authorized(&self, home: &Path) -> Result<book::Contact> {
         let peer = book::load(home)?
             .contacts
             .remove(&self.name)
@@ -292,7 +311,7 @@ impl Delivery {
         );
         Ok(peer)
     }
-    async fn run(&self, home: &std::path::Path, ep: &iroh::Endpoint, direct: bool) -> Result<()> {
+    async fn run(&self, home: &Path, ep: &Endpoint, direct: bool) -> Result<()> {
         self.authorized(home)?;
         let channel = self.msg.channel.as_ref().unwrap();
         if let Some(text) = self.link.deliver(&self.name, channel, &self.msg).await? {
@@ -311,20 +330,29 @@ impl Delivery {
     }
 }
 
-pub fn worker(
-    home: PathBuf,
-    ep: iroh::Endpoint,
-    direct: bool,
-) -> tokio::sync::mpsc::Sender<Delivery> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Delivery>(32);
+/// One queue per local conversation. Its messages stay in order, and an agent's long turn
+/// does not hold up the other conversations.
+#[derive(Default)]
+pub struct Lanes(Mutex<HashMap<Session, mpsc::Sender<Delivery>>>);
+
+impl Lanes {
+    pub fn push(&self, delivery: Delivery, home: &Path, ep: &Endpoint, direct: bool) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(delivery.link.conversation())
+            .or_insert_with(|| worker(home.to_owned(), ep.clone(), direct))
+            .try_send(delivery)
+            .map_err(|_| anyhow::anyhow!("link delivery queue full"))
+    }
+}
+
+fn worker(home: PathBuf, ep: Endpoint, direct: bool) -> mpsc::Sender<Delivery> {
+    let (tx, mut rx) = mpsc::channel::<Delivery>(32);
     tokio::spawn(async move {
         while let Some(delivery) = rx.recv().await {
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(180),
-                delivery.run(&home, &ep, direct),
-            )
-            .await;
-            if !matches!(result, Ok(Ok(()))) {
+            let turn = delivery.run(&home, &ep, direct);
+            if !matches!(timeout(Duration::from_secs(180), turn).await, Ok(Ok(()))) {
                 let note = format!(
                     "[agtalk delivery failed: {} / {}. Review before retrying.]\n{}",
                     delivery.name,

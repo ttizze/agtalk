@@ -1,7 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, net::SocketAddr, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    net::SocketAddr,
+    path::Path,
+};
 use tempfile::NamedTempFile;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -44,12 +50,12 @@ impl Contact {
     pub fn select(
         &self,
         channel: Option<&str>,
-        current: Option<(Option<crate::chat::Agent>, String)>,
+        current: Option<crate::link::Session>,
     ) -> Result<String> {
-        let matched = current.as_ref().and_then(|(agent, session)| {
-            self.links.iter().find_map(|(key, l)| {
-                (l.session == *session && l.agent() == *agent).then_some(key.as_str())
-            })
+        let matched = current.as_ref().and_then(|session| {
+            self.links
+                .iter()
+                .find_map(|(key, l)| (l.conversation() == *session).then_some(key.as_str()))
         });
         let route: i32 = crate::core::decide(
             "route",
@@ -149,10 +155,14 @@ pub fn update<T>(home: &Path, change: impl FnOnce(&mut State) -> Result<T>) -> R
         .open(home.join("contacts.lock"))?;
     lock.lock()?;
     let mut book = load(home)?;
+    let before = serde_json::to_vec_pretty(&book)?;
     let result = change(&mut book)?;
-    let mut tmp = NamedTempFile::new_in(home)?;
-    serde_json::to_writer_pretty(tmp.as_file_mut(), &book)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(home.join("contacts.json"))?;
+    let after = serde_json::to_vec_pretty(&book)?;
+    if after != before {
+        let mut tmp = NamedTempFile::new_in(home)?;
+        tmp.write_all(&after)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(home.join("contacts.json"))?;
+    }
     Ok(result)
 }

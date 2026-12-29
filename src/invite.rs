@@ -3,14 +3,14 @@ use crate::{
     control,
     core::decide,
     link::{self, Link},
-    send,
+    port, send,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as CODE};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    io,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -79,9 +79,6 @@ struct Packet {
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
-fn port(home: &Path) -> Result<u16> {
-    Ok(fs::read_to_string(home.join("port"))?.parse()?)
-}
 fn channel(token: &[u8; 16]) -> String {
     format!("i{}", CODE.encode(&token[..8]))
 }
@@ -111,7 +108,7 @@ impl Pending {
         Ok(())
     }
     fn local(&self) -> Result<bool> {
-        Ok(link::current()? == Some((self.link.agent(), self.link.session.clone())))
+        Ok(link::current()? == Some(self.link.conversation()))
     }
     fn connect(self, state: &mut State, own: EndpointId, name: String) -> Result<()> {
         let peer = self.peer.context("missing peer")?;

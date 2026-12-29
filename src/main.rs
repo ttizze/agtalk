@@ -8,8 +8,9 @@ use anyhow::{Context, Result, ensure};
 use book::valid_name;
 use clap::{Parser, Subcommand};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
-    endpoint::{Incoming, presets},
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
+    address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
+    endpoint::{Connection, Incoming, NetReportConfig, QuicTransportConfig, presets},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,6 +20,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
+use tempfile::NamedTempFile;
 use tokio::{io::AsyncWriteExt, process::Command, task::JoinSet, time::timeout};
 
 const ALPN: &[u8] = b"agtalk/2";
@@ -123,30 +125,29 @@ enum Action {
 }
 
 fn key(path: &Path) -> Result<SecretKey> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(path) {
-        Ok(mut f) => {
-            let key = SecretKey::generate();
-            f.write_all(&key.to_bytes())?;
-            Ok(key)
+    if !path.try_exists()? {
+        let mut file = NamedTempFile::new_in(path.parent().context("invalid identity path")?)?;
+        file.write_all(&SecretKey::generate().to_bytes())?;
+        file.as_file().sync_all()?;
+        // Another process may have created the identity meanwhile. Its key wins.
+        if let Err(e) = file.persist_noclobber(path)
+            && e.error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e.error.into());
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let bytes = fs::read(path)?;
-            Ok(SecretKey::from_bytes(
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .context("invalid identity file")?,
-            ))
-        }
-        Err(e) => Err(e.into()),
     }
+    let bytes = fs::read(path)?;
+    Ok(SecretKey::from_bytes(
+        bytes
+            .as_slice()
+            .try_into()
+            .context("invalid identity file")?,
+    ))
+}
+
+fn port(home: &Path) -> Result<u16> {
+    let port = fs::read_to_string(home.join("port")).context("listener is not running")?;
+    Ok(port.parse()?)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -253,7 +254,7 @@ async fn send(ep: &Endpoint, addr: EndpointAddr, body: &str) -> Result<()> {
     Ok(())
 }
 
-async fn send_frame(conn: &iroh::endpoint::Connection, body: &str) -> Result<()> {
+async fn send_frame(conn: &Connection, body: &str) -> Result<()> {
     let (mut tx, mut rx) = conn.open_bi().await?;
     tx.write_all(body.as_bytes()).await?;
     tx.finish()?;
@@ -265,7 +266,7 @@ async fn send_frame(conn: &iroh::endpoint::Connection, body: &str) -> Result<()>
 }
 
 struct Listener {
-    linked: tokio::sync::mpsc::Sender<link::Delivery>,
+    lanes: link::Lanes,
     chats: chat::Chats,
     ep: Endpoint,
     controller: EndpointId,
@@ -323,14 +324,14 @@ impl Listener {
             msg.validate()?;
             if let Some(channel) = &msg.channel {
                 let link = sender.links.get(channel).context("unknown link")?;
-                self.linked
-                    .try_send(link::Delivery {
-                        peer: id,
-                        name: name.clone(),
-                        link: link.clone(),
-                        msg,
-                    })
-                    .map_err(|_| anyhow::anyhow!("link delivery queue full"))?;
+                let delivery = link::Delivery {
+                    peer: id,
+                    name: name.clone(),
+                    link: link.clone(),
+                    msg,
+                };
+                self.lanes
+                    .push(delivery, &self.home, &self.ep, self.direct)?;
             } else {
                 ensure!(sender.links.is_empty(), "missing link channel");
                 let route = sender.destination(msg.reply_to.as_deref())?;
@@ -396,33 +397,34 @@ impl Listener {
     }
 }
 
-async fn local_endpoint(home: &Path, id: EndpointId) -> Result<(Endpoint, EndpointAddr)> {
-    let port = fs::read_to_string(home.join("port"))
-        .context("listener is not running")?
-        .parse::<u16>()?;
-    let addr = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], port).into());
+async fn connect_local(home: &Path, id: EndpointId) -> Result<(Endpoint, Connection)> {
+    let addr = EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], port(home)?).into());
     let ep = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0")?
         .transport_config(
-            iroh::endpoint::QuicTransportConfig::builder()
+            QuicTransportConfig::builder()
                 .keep_alive_interval(Duration::from_secs(10))
                 .build(),
         )
         .secret_key(key(&home.join("controller"))?)
         .bind()
         .await?;
-    Ok((ep, addr))
+    // A killed listener leaves its port file behind. A live one answers on loopback at once.
+    let conn = timeout(Duration::from_secs(2), ep.connect(addr, ALPN))
+        .await
+        .context("listener is not running")??;
+    Ok((ep, conn))
 }
 
 async fn control(home: &Path, id: EndpointId, body: &str, seconds: u64) -> Result<()> {
-    let (ep, addr) = local_endpoint(home, id).await?;
-    let result = timeout(Duration::from_secs(seconds), send(&ep, addr, body)).await;
+    let (ep, conn) = connect_local(home, id).await?;
+    let result = timeout(Duration::from_secs(seconds), send_frame(&conn, body)).await;
     ep.close().await;
     result.context("no acknowledgement from listener")?
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
     if matches!(args.action, Action::Uninstall) {
@@ -563,17 +565,24 @@ async fn main() -> Result<()> {
             lock.try_lock().context("listener already running")?;
             let port_file = home.join("port");
             let controller = key(&home.join("controller"))?.public();
-            let builder = if direct {
-                Endpoint::builder(presets::Minimal)
-            } else {
-                Endpoint::builder(presets::N0)
-            };
-            let ep = builder
+            let mut builder = Endpoint::builder(presets::Minimal)
                 .bind_addr(format!("0.0.0.0:{port}"))?
                 .secret_key(identity)
-                .alpns(vec![ALPN.to_vec()])
-                .bind()
-                .await?;
+                .alpns(vec![ALPN.to_vec()]);
+            if !direct {
+                let mut probes = NetReportConfig::default();
+                probes.captive_portal_check = false;
+                // The directory keeps records for days, and address changes publish at once.
+                let publisher =
+                    PkarrPublisher::n0_dns().republish_interval(Duration::from_secs(30 * 60));
+                builder = builder
+                    .relay_mode(RelayMode::Default)
+                    .net_report_config(probes)
+                    .address_lookup(publisher)
+                    .address_lookup(PkarrResolver::n0_dns())
+                    .address_lookup(DnsAddressLookup::n0_dns());
+            }
+            let ep = builder.bind().await?;
             let port = ep
                 .bound_sockets()
                 .iter()
@@ -583,7 +592,7 @@ async fn main() -> Result<()> {
             fs::write(&port_file, port.to_string())?;
             eprintln!("Listening: {id} (UDP {port})");
             Listener {
-                linked: link::worker(home.clone(), ep.clone(), direct),
+                lanes: link::Lanes::default(),
                 chats: chat::Chats::default(),
                 ep,
                 controller,

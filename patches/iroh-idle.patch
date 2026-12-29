@@ -1,0 +1,131 @@
+--- a/src/net_report.rs
++++ b/src/net_report.rs
+@@ -129,8 +129,7 @@
+     }
+ }
+ 
+-const FULL_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+-const ENOUGH_ENDPOINTS: usize = 3;
++const FULL_REPORT_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+ 
+ /// Client to run net_reports.
+ #[derive(Debug)]
+@@ -326,7 +325,9 @@
+         self.metrics.reports.inc();
+ 
+         let num_relays = self.relay_map.len();
+-        let enough_relays = std::cmp::min(num_relays, ENOUGH_ENDPOINTS);
++        // Two relays are enough to compare one address family. Covering both takes a third.
++        let families = usize::from(if_state.have_v4) + usize::from(if_state.have_v6);
++        let enough_relays = std::cmp::min(num_relays, families + 1);
+         #[cfg(wasm_browser)]
+         let if_state = IfStateDetails::default();
+         #[cfg(not(wasm_browser))]
+@@ -336,20 +337,6 @@
+         };
+ 
+         let mut report = Report::default();
+-
+-        // Start the reportgen client to start any needed probes
+-        let (actor, mut probe_rx) = reportgen::Client::new(
+-            self.reports.last.clone(),
+-            self.relay_map.clone(),
+-            self.probes.clone(),
+-            self.captive_portal_check,
+-            if_state.clone(),
+-            shutdown_token.child_token(),
+-            #[cfg(not(wasm_browser))]
+-            self.socket_state.clone(),
+-            #[cfg(not(wasm_browser))]
+-            self.tls_config.clone(),
+-        );
+ 
+         #[cfg(not(wasm_browser))]
+         let reports = self
+@@ -366,12 +353,28 @@
+             report.update(&r);
+         }
+ 
+-        if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
+-            // check if we already have enough probes immediately after QAD returns
+-            trace!("have enough probe reports, aborting further probes");
+-            // shuts down the probes
+-            drop(actor);
++        // An IPv6 address alone, as VPNs and container bridges assign, is no route to a relay.
++        let if_state = IfStateDetails {
++            have_v4: if_state.have_v4,
++            have_v6: if_state.have_v6 && (report.udp_v6 || !report.udp_v4),
++        };
++        if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
++            trace!("have enough probe reports, skipping further probes");
+         } else {
++            // HTTPS only stands in for missing QAD results. Racing them costs a TLS handshake
++            // with every relay, several times over.
++            let (actor, mut probe_rx) = reportgen::Client::new(
++                self.reports.last.clone(),
++                self.relay_map.clone(),
++                self.probes.clone(),
++                self.captive_portal_check,
++                if_state.clone(),
++                shutdown_token.child_token(),
++                #[cfg(not(wasm_browser))]
++                self.socket_state.clone(),
++                #[cfg(not(wasm_browser))]
++                self.tls_config.clone(),
++            );
+             #[cfg(not(wasm_browser))]
+             let mut qad_v4_stream = self.qad_conns.watch_v4();
+             #[cfg(wasm_browser)]
+@@ -476,7 +479,10 @@
+         let v4_report = self.qad_conns.current_v4();
+         let v6_report = self.qad_conns.current_v6();
+         let needs_v4_probe = v4_report.is_none();
+-        let needs_v6_probe = v6_report.is_some() != if_state.have_v6;
++        // Without IPv6 internet every probe times out. Once IPv4 works, wait for the next full report.
++        let needs_v6_probe = if_state.have_v6
++            && v6_report.is_none()
++            && (needs_v4_probe || self.reports.last.as_ref().is_none_or(|last| last.udp_v6));
+ 
+         let mut reports = Vec::new();
+ 
+@@ -855,7 +861,7 @@
+         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
+     };
+ 
+-    let observer = Watchable::new(None);
++    let observer = Watchable::new(Some(report.clone()));
+     let endpoint = relay.url.clone();
+     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
+         let conn = conn.clone();
+@@ -921,7 +927,7 @@
+         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
+     };
+ 
+-    let observer = Watchable::new(None);
++    let observer = Watchable::new(Some(report.clone()));
+     let endpoint = relay.url.clone();
+     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
+         let observer = observer.clone();
+--- a/src/socket.rs
++++ b/src/socket.rs
+@@ -1558,10 +1558,19 @@
+                 report = net_report_watcher.updated() => {
+                     match report {
+                         Ok((report, _)) => {
++                            let has_udp = report.as_ref().is_some_and(|r| r.has_udp());
+                             self.handle_net_report_report(report);
+                             #[cfg(not(wasm_browser))]
+                             {
+-                                self.periodic_re_stun_timer = new_re_stun_timer(true);
++                                // Without UDP there is no NAT mapping to keep alive, and every
++                                // other retry opens TLS connections to all relays.
++                                self.periodic_re_stun_timer =
++                                    if has_udp || self.sock.my_relay().is_none() {
++                                        new_re_stun_timer(true)
++                                    } else {
++                                        let d = Duration::from_secs(5 * 60);
++                                        time::interval_at(time::Instant::now() + d, d)
++                                    };
+                             }
+                         }
+                         Err(_) => {

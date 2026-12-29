@@ -8,9 +8,9 @@
     $null = New-Item -Type Directory -Path $dir
     $exe = Join-Path $dir 'agtalk.exe'
     try {
-        $url = 'https://github.com/ttizze/agtalk/releases/download/v0.1.2/agtalk-windows-x64.exe'
+        $url = 'https://github.com/ttizze/agtalk/releases/download/v0.1.3/agtalk-windows-x64.exe'
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne '2ed549cef0351155eeeaf61afd48ceffbe3bfb2c2f5cfb621250ade86911ef48') {
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne 'b3462ec25a6cae5b911befca0fc38eec18babb47d5205fbec4514a913bc8b609') {
             throw 'agtalk download checksum mismatch.'
         }
         & $exe install
