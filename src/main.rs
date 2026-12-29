@@ -48,8 +48,8 @@ struct Network {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Install this binary, agent skills, and the login receiver.
-    Install(Network),
+    /// Install or update this binary, agent skills, and the login receiver.
+    Install(install::Network),
     /// Remove the user installation, retaining profile data.
     Uninstall,
     /// Create or show this profile's public address.
@@ -106,6 +106,10 @@ enum Action {
         /// Local executable that receives the message on stdin.
         #[arg(long)]
         hook: Option<PathBuf>,
+        /// Hand over to the installed receiver, which has no console window.
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        background: bool,
         #[command(flatten)]
         network: Network,
     },
@@ -220,8 +224,13 @@ impl Target {
                 let bin = std::env::var_os("AGTALK_T3")
                     .map(PathBuf::from)
                     .or_else(|| {
+                        let launcher = if cfg!(windows) {
+                            ".t3/bin/t3.cmd"
+                        } else {
+                            ".t3/bin/t3"
+                        };
                         dirs::home_dir()
-                            .map(|h| h.join(".t3/bin/t3"))
+                            .map(|h| h.join(launcher))
                             .filter(|p| p.is_file())
                     })
                     .unwrap_or_else(|| "t3".into());
@@ -287,12 +296,21 @@ impl Listener {
         let mut receipt: &[u8] = b"ok";
         if let Some(cmd) = body.strip_prefix("pair ") {
             let result = if id == self.controller {
-                invite::forward(&self.home, &self.ep, self.direct, cmd).await
+                invite::forward(&self.home, &self.ep, self.direct, cmd)
+                    .await
+                    .map(|()| None)
             } else {
                 invite::receive(&self.home, self.ep.id(), id, self.direct, cmd)
             };
             match result {
-                Ok(()) => {}
+                Ok(None) => {}
+                Ok(Some(notice)) => {
+                    let conversation = notice.link.conversation();
+                    let job = notice.clone().run(self.home.clone());
+                    if self.lanes.push(conversation, job).is_err() {
+                        notice.save(&self.home).await;
+                    }
+                }
                 Err(e) if e.is::<invite::RequestGone>() => receipt = b"gone",
                 Err(e) => return Err(e),
             }
@@ -300,11 +318,11 @@ impl Listener {
             let book = book::load(&self.home)?.contacts;
             if let Some(peer) = body.strip_prefix("chat ") {
                 let peer = peer.parse::<EndpointId>()?;
-                ensure!(
-                    book.values().any(|contact| contact.id == peer),
-                    "unknown chat contact"
-                );
-                self.chats.attach(peer, conn.clone())?;
+                let (name, _) = book
+                    .iter()
+                    .find(|(_, contact)| contact.id == peer)
+                    .context("unknown chat contact")?;
+                self.chats.attach((name.clone(), peer), conn.clone())?;
                 attached = true;
             } else if body != "status" {
                 let (to, json) = body.split_once('\n').context("missing recipient")?;
@@ -330,8 +348,9 @@ impl Listener {
                     link: link.clone(),
                     msg,
                 };
-                self.lanes
-                    .push(delivery, &self.home, &self.ep, self.direct)?;
+                let conversation = delivery.link.conversation();
+                let job = delivery.run(self.home.clone(), self.ep.clone(), self.direct);
+                self.lanes.push(conversation, job)?;
             } else {
                 ensure!(sender.links.is_empty(), "missing link channel");
                 let route = sender.destination(msg.reply_to.as_deref())?;
@@ -345,7 +364,7 @@ impl Listener {
                     msg.text
                 );
                 if msg.reply_to.is_none()
-                    && let Some(chat) = self.chats.active(id)
+                    && let Some(chat) = self.chats.active(&(name.clone(), id))
                 {
                     send_frame(&chat, &body).await?;
                 } else {
@@ -427,15 +446,15 @@ async fn control(home: &Path, id: EndpointId, body: &str, seconds: u64) -> Resul
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    if matches!(args.action, Action::Uninstall) {
-        return install::uninstall();
-    }
     let home = match args.home {
         Some(p) => p,
         None => dirs::data_local_dir()
             .context("set AGTALK_HOME")?
             .join("agtalk"),
     };
+    if matches!(args.action, Action::Uninstall) {
+        return install::uninstall(&home);
+    }
     let mut dir = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -447,14 +466,12 @@ async fn main() -> Result<()> {
     let id = identity.public();
 
     match args.action {
-        Action::Install(Network { direct, port }) => {
-            install::install(&home, id, direct, port).await?
-        }
+        Action::Install(network) => install::install(&home, id, network).await?,
         Action::Uninstall => unreachable!(),
         Action::Pair(action) => action.run(&home, id).await?,
         Action::Id => println!("{id}"),
         Action::Start => install::wake(&home, id).await?,
-        Action::Link(setup) => book::update(&home, |b| setup.save(&mut b.contacts, id))?,
+        Action::Link(setup) => book::update(&home, |state| setup.save(state, id))?,
         Action::Scope {
             name,
             channel,
@@ -503,7 +520,9 @@ async fn main() -> Result<()> {
             println!("Listening");
         }
         Action::Add { name, address } => book::update(&home, |state| {
-            book::add(&mut state.contacts, name, &address, id, link::t3_thread()?)
+            let address = book::parse(&address)?;
+            state.ensure_not_invited(&name, address.0)?;
+            book::add(&mut state.contacts, name, address, id, link::t3_thread()?)
         })?,
         Action::Contacts => {
             for (name, p) in book::load(&home)?.contacts {
@@ -547,10 +566,15 @@ async fn main() -> Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         },
+        #[cfg(windows)]
+        Action::Listen {
+            background: true, ..
+        } => install::background()?,
         Action::Listen {
             hook,
             inbox,
             network: Network { direct, port },
+            ..
         } => {
             let target = match hook {
                 Some(p) => Target::Hook(p.canonicalize()?),
@@ -629,21 +653,30 @@ async fn main() -> Result<()> {
                 msg.channel.is_none() || !contact.links.is_empty(),
                 "unknown link"
             );
-            let to = if !contact.links.is_empty() {
+            let linked = !contact.links.is_empty();
+            if linked {
                 msg.channel = Some(contact.select(msg.channel.as_deref(), link::current()?)?);
-                contact.id
-            } else if let Some(thread) = link::t3_thread()? {
-                book::update(&home, |state| {
-                    let peer = state.contacts.get_mut(&name).context("unknown contact")?;
-                    msg.origin = Some(peer.route(thread));
-                    Ok(peer.id)
-                })?
-            } else {
-                contact.id
-            };
+            }
             msg.validate()?;
-            let body = format!("{to}\n{}", serde_json::to_string(&msg)?);
+            let thread = if linked { None } else { link::t3_thread()? };
+            if let Some(thread) = &thread {
+                msg.origin = Some(book::update(&home, |state| {
+                    let peer = state.contacts.get_mut(&name).context("unknown contact")?;
+                    Ok(peer.route(thread.clone()))
+                })?);
+            }
+            let body = format!("{}\n{}", contact.id, serde_json::to_string(&msg)?);
             control(&home, id, &body, 35).await?;
+            // Only a delivered message decides where this contact's own messages arrive.
+            if let Some(thread) = thread.filter(|_| contact.default_thread.is_none()) {
+                book::update(&home, |state| {
+                    let peer = state.contacts.get_mut(&name);
+                    if let Some(peer) = peer.filter(|p| p.id == contact.id && p.links.is_empty()) {
+                        peer.default_thread.get_or_insert(thread);
+                    }
+                    Ok(())
+                })?;
+            }
             println!("Accepted by {name}");
         }
     }

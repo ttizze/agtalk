@@ -22,6 +22,21 @@ pub struct State {
     pub contacts: Book,
 }
 
+impl State {
+    /// An open invitation registers its contact once it is approved. Registering the same one by
+    /// hand meanwhile would leave two competing destinations.
+    pub fn ensure_not_invited(&self, name: &str, id: EndpointId) -> Result<()> {
+        ensure!(
+            !self
+                .pending
+                .iter()
+                .any(|(key, p)| p.open() && (key == name || p.peer == Some(id))),
+            "an invitation for this contact is open, complete or cancel it first"
+        );
+        Ok(())
+    }
+}
+
 pub type Book = BTreeMap<String, Contact>;
 
 #[derive(Serialize, Deserialize)]
@@ -29,7 +44,7 @@ pub struct Contact {
     pub id: EndpointId,
     #[serde(default)]
     pub links: BTreeMap<String, crate::link::Link>,
-    address: Option<SocketAddr>,
+    pub address: Option<SocketAddr>,
     pub default_thread: Option<String>,
     threads: BTreeMap<String, String>,
 }
@@ -86,8 +101,8 @@ impl Contact {
         ensure!(!direct, "direct mode needs a contact address");
         Ok(addr)
     }
+    /// The token that brings an answer back to this thread.
     pub fn route(&mut self, thread: String) -> String {
-        self.default_thread.get_or_insert_with(|| thread.clone());
         self.threads
             .entry(thread)
             .or_insert_with(|| format!("{:032x}", rand::random::<u128>()))
@@ -107,17 +122,21 @@ impl Contact {
     }
 }
 
+/// Parse `PUBLIC_ID` or `PUBLIC_ID@IP:PORT`.
+pub fn parse(target: &str) -> Result<(EndpointId, Option<SocketAddr>)> {
+    Ok(match target.split_once('@') {
+        Some((id, address)) => (id.parse()?, Some(address.parse()?)),
+        None => (target.parse()?, None),
+    })
+}
+
 pub fn add(
     book: &mut Book,
     name: String,
-    target: &str,
+    (id, address): (EndpointId, Option<SocketAddr>),
     own: EndpointId,
     thread: Option<String>,
 ) -> Result<()> {
-    let (id, ip) = target
-        .split_once('@')
-        .map_or((target, None), |(id, a)| (id, Some(a)));
-    let id: EndpointId = id.parse()?;
     ensure!(
         valid_name(&name) && id != own,
         "invalid name or self contact"
@@ -131,7 +150,7 @@ pub fn add(
         Contact {
             id,
             links: BTreeMap::new(),
-            address: ip.map(str::parse).transpose()?,
+            address,
             default_thread: thread,
             threads: BTreeMap::new(),
         },

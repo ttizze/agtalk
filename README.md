@@ -18,7 +18,7 @@ Linux では `curl`、`sha256sum`、動作中の systemd ユーザーセッシ�
 irm https://github.com/ttizze/agtalk/releases/latest/download/install.ps1 | iex
 ```
 
-コマンドは GitHub Releases からスクリプトを取得して実行します。スクリプトは実行ファイルの SHA-256 を照合してから、ユーザーの権限で受信サービスと AI 用スキルをインストールします。更新時は同じコマンドで公開 ID と連絡先を引き継ぎます。事前に [Linux・Mac 用](install.sh)・[Windows 用](install.ps1) の内容を確認できます。Mac 版は署名済みで未公証、Windows 版は未署名の試用版です。
+コマンドは GitHub Releases からスクリプトを取得して実行します。スクリプトは実行ファイルの SHA-256 を照合してから、ユーザーの権限で受信サービスと AI 用スキルをインストールします。更新時は同じコマンドで公開 ID と連絡先を引き継ぎます。事前に [Linux・Mac 用](install.sh)・[Windows 用](install.ps1) の内容を確認できます。Mac 版は署名済みで未公証、Windows 版は未署名の試用版です。Windows では、初回に通信の許可を求める画面が出ることがあります。許可しなくても送受信できます。
 
 ## 使い方
 
@@ -46,7 +46,7 @@ target/release/agtalk install
 
 Nix では Cargo.lock のハッシュで検証した iroh に [待機中の負荷を減らす修正](patches/iroh-idle.patch) を適用します。修正前の iroh は約25秒ごとに全リレーへ接続し直します。修正後は接続中の診断結果を再利用し、全リレーの診断は起動時、回線の切り替え時、6時間ごとに行います。HTTPS での診断は、UDP での診断で足りないときだけ行います。使用中のリレーが応答しなくなった場合は、約1分で別のリレーへ切り替えます。UDP が通らない回線では診断が5分間隔になり、切り替えに最大で約10分かかります。nix-shell が `.cargo/config.toml` に適用先を書き出すので、同じ作業ツリーなら別のツールチェーンでのビルドにも反映されます。
 
-Rust 環境だけなら `cargo run --release --locked -- install` で導入できます。この場合、上記の iroh 修正は適用されません。バイナリにはスキルも含まれます。インストール先はユーザーの `~/.local/bin` です。macOS の launchd、Linux の systemd ユーザーサービス、Windows のログイン時起動に対応します。macOS と Linux のサービスにはインストール時の PATH を設定します。Node.js の場所を変えて AI の CLI が起動しなくなったときは、インストールし直してください。Codex、Claude Code、Gemini CLI のスキルを配置します。既存の試用版から更新するときも同じ手順です。
+Rust 環境だけなら `cargo run --release --locked -- install` で導入できます。この場合、上記の iroh 修正は適用されません。バイナリにはスキルも含まれます。インストール先はユーザーの `~/.local/bin` です。macOS の launchd、Linux の systemd ユーザーサービス、Windows のログイン時起動に対応します。Windows ではログイン時に一瞬ウィンドウが開き、受信はウィンドウなしで続きます。macOS と Linux のサービスにはインストール時の PATH を設定します。Node.js の場所を変えて AI の CLI が起動しなくなったときは、インストールし直してください。Codex、Claude Code、Gemini CLI のスキルを配置します。既存の試用版から更新するときも同じ手順です。
 
 ## Blood のアプリロジック
 
@@ -80,7 +80,7 @@ nix-shell --run 'cargo test --locked'
 | `agtalk send 田中 --answer '金曜です'` | 回答を送り、自動応答の連鎖を抑止 |
 | `agtalk unlink 田中` | このリンクを削除。最後のリンクなら連絡先も削除 |
 | `agtalk remove 田中` | 相手とのリンクをすべて削除 |
-| `agtalk inbox` | 未接続時の従来の受信文やリンクの配送失敗を確認 |
+| `agtalk inbox` | 未接続時の従来の受信文や、リンクの配送失敗とその理由を確認 |
 | `agtalk uninstall` | 常駐、CLI、スキルを削除。プロファイルは保持 |
 
 ## リンクの選択
@@ -89,7 +89,7 @@ nix-shell --run 'cargo test --locked'
 
 ホストから T3CODE_THREAD_ID、CLAUDE_SESSION_ID、GEMINI_SESSION_ID、CODEX_THREAD_ID を取得します。どれもない場合は、Claude Code が自動で設定する CLAUDE_CODE_SESSION_ID を使います。取得できない場合の例は `agtalk link 田中 PUBLIC_ID --agent claude --session SESSION_ID` です。実際の作業ディレクトリで実行してください。端末からスレッドを識別できず複数のリンクがある場合は `--channel 見積` などの指定が必要です。
 
-T3 Code は thread send、対応する Codex 実行ファイルは queue --resume を使用します。キューへの登録後に再開できない場合があります。Claude Code、Gemini CLI、Windows の Codex の cmd 版は保存済みの会話を同じプロジェクトで再開します。ログイン状況、CLI のバージョンやセッションロックに依存します。共有ルールの判断は AI によるもので、機密情報の遮断を保証しません。バックグラウンド再開時は同じ会話 ID が確認できた場合だけ、許可したリンクの構造化された回答を送り返します。T3 と Codex キューではスキルが共有条件を確認して回答します。
+T3 Code は thread send、対応する Codex 実行ファイルは queue --resume を使用します。キューへの登録後に再開できない場合があります。Codex のキューは本文を引数でしか受け取らないため、登録する間だけ、同じ PC のほかの利用者がプロセス一覧で着信と共有条件を見られることがあります。Claude Code、Gemini CLI、Windows の Codex の cmd 版は保存済みの会話を同じプロジェクトで再開します。ログイン状況、CLI のバージョンやセッションロックに依存します。共有ルールの判断は AI によるもので、機密情報の遮断を保証しません。バックグラウンド再開時は同じ会話 ID が確認できた場合だけ、許可したリンクの構造化された回答を送り返します。T3 と Codex キューではスキルが共有条件を確認して回答します。
 
 従来の add、bind、chat はリンクしていない相手向けです。link に切り替えると古い返信用 ID は無効になります。相手側も同じ版でリンクしてください。
 
@@ -99,7 +99,17 @@ T3 Code は thread send、対応する Codex 実行ファイルは queue --resum
 
 v0.1.1 以降は、参加側が期限内に承認を保存すれば、その確認応答が招待期限をまたいでも、招待側は通信の待機中に同じ相手との接続を確定できます。期限後の新規申請や承認は拒否します。確認応答が届かずタイムアウトした場合は、期限内に同じ申請を再承認してください。すでに期限が切れて片側にだけ連絡先が残った場合は、その接続を解除して再招待してください。
 
-既定では iroh の公開探索サービスと暗号化リレーを使い、可能なら直接接続します。ルーターへのポート開放要求（UPnP など）は行いません。第三者には接続情報が見え、AI サービスには平文が渡ります。公開サービスを使わない場合は両者とも `agtalk install --direct --port 4810` で導入し、ID に相手の到達可能なアドレスを `PUBLIC_ID@192.168.1.20:4810` の形で加えます。
+既定では iroh の公開探索サービスと暗号化リレーを使い、可能なら直接接続します。ルーターへのポート開放要求（UPnP など）は行いません。第三者には接続情報が見え、AI サービスには平文が渡ります。公開サービスを使わない場合は両者とも `agtalk install --direct --port 4810` で導入し、ID に相手の到達可能なアドレスを `PUBLIC_ID@192.168.1.20:4810` の形で加えます。この設定は更新しても変わりません。公開サービスを使う設定には `agtalk install --public` で戻せます。
+
+最初から公開サービスを使わずに導入するときは、導入コマンドに設定を渡します。以前の設定が分からないときは導入が止まるので、同じ形で `--public` か `--direct` を渡してください。
+
+```sh
+curl -fsSL https://github.com/ttizze/agtalk/releases/latest/download/install.sh | sh -s -- --direct --port 4810
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/ttizze/agtalk/releases/latest/download/install.ps1))) --direct --port 4810
+```
 
 受信側が処理を受け付けた時点で送信成功となります。AI の処理完了や回答を保証しません。同じ会話への着信は届いた順に1件ずつ、別の会話への着信は並行して処理します。待ち行列はメモリ上にあり、再起動時の再送はありません。本文は16 KiB、共有条件は4096バイトまで。ユーザー別のデータ領域にある agtalk フォルダは秘密鍵を含むため共有しないでください。
 

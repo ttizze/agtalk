@@ -1,6 +1,6 @@
 use crate::{
     Message, Target,
-    book::{self, Book, valid_name},
+    book::{self, Book, State, valid_name},
     chat::Agent,
 };
 use anyhow::{Context, Result, ensure};
@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env,
+    net::SocketAddr,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Mutex,
     time::Duration,
 };
@@ -78,7 +80,7 @@ pub fn current() -> Result<Option<Session>> {
     }
     let index = (host - 1) as usize;
     let id = ids[index].clone().context("missing session")?;
-    ensure!(valid_name(&id), "invalid session ID");
+    ensure!(valid_session(&id), "invalid session ID");
     Ok(Some((
         [
             None,
@@ -88,6 +90,14 @@ pub fn current() -> Result<Option<Session>> {
         ][index],
         id,
     )))
+}
+
+/// Hosts choose these IDs, and T3 also uses colons and percent escapes in them.
+/// An ID is passed on as a command argument, so it must not look like an option.
+pub fn valid_session(id: &str) -> bool {
+    (1..=256).contains(&id.len())
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
 pub fn check_share(scope: &str) -> Result<()> {
@@ -104,10 +114,14 @@ pub fn check_share(scope: &str) -> Result<()> {
 }
 
 impl Setup {
-    pub fn save(self, book: &mut Book, own: EndpointId) -> Result<()> {
+    pub fn save(self, state: &mut State, own: EndpointId) -> Result<()> {
         ensure!(valid_name(&self.channel), "invalid channel");
         let link = Link::capture(self.agent, self.session, self.share)?;
-        link.connect(book, own, self.name, self.channel, self.address.as_deref())
+        let address = self.address.as_deref().map(book::parse).transpose()?;
+        if let Some((id, _)) = address {
+            state.ensure_not_invited(&self.name, id)?;
+        }
+        link.connect(&mut state.contacts, own, self.name, self.channel, address)
     }
 }
 impl Link {
@@ -121,7 +135,7 @@ impl Link {
             None => current()?
                 .context("run link inside the conversation or provide --agent and --session")?,
         };
-        ensure!(valid_name(&session), "invalid session ID");
+        ensure!(valid_session(&session), "invalid session ID");
         let host = match agent {
             None => Host::T3,
             Some(agent) => Host::Cli {
@@ -145,16 +159,14 @@ impl Link {
         own: EndpointId,
         name: String,
         channel: String,
-        target: Option<&str>,
+        target: Option<(EndpointId, Option<SocketAddr>)>,
     ) -> Result<()> {
-        if let Some(address) = target {
-            if let Some(peer) = book.get(&name) {
-                ensure!(
-                    address.split('@').next().unwrap().parse::<EndpointId>()? == peer.id,
-                    "contact ID mismatch"
-                );
+        if let Some((id, address)) = target {
+            if let Some(peer) = book.get_mut(&name) {
+                ensure!(id == peer.id, "contact ID mismatch");
+                peer.address = address.or(peer.address);
             } else {
-                book::add(book, name.clone(), address, own, None)?;
+                book::add(book, name.clone(), (id, address), own, None)?;
             }
         }
         let peer = book.get_mut(&name).context("unknown contact")?;
@@ -311,7 +323,28 @@ impl Delivery {
         );
         Ok(peer)
     }
-    async fn run(&self, home: &Path, ep: &Endpoint, direct: bool) -> Result<()> {
+    /// Hand the message to its conversation. Whatever cannot be handed over goes to the inbox.
+    pub async fn run(self, home: PathBuf, ep: Endpoint, direct: bool) {
+        let limit = Duration::from_secs(180);
+        let reason = match timeout(limit, self.turn(&home, &ep, direct)).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => "timed out".into(),
+        };
+        let note = format!(
+            "[agtalk delivery failed: {} / {}. {reason}. Review before retrying.]\n{}",
+            self.name,
+            self.msg.channel.as_deref().unwrap_or_default(),
+            self.msg.text
+        );
+        if let Err(e) = Target::Inbox(home.join("inbox"))
+            .deliver(&self.name, &note)
+            .await
+        {
+            eprintln!("Could not save failed delivery: {e}");
+        }
+    }
+    async fn turn(&self, home: &Path, ep: &Endpoint, direct: bool) -> Result<()> {
         self.authorized(home)?;
         let channel = self.msg.channel.as_ref().unwrap();
         if let Some(text) = self.link.deliver(&self.name, channel, &self.msg).await? {
@@ -330,44 +363,33 @@ impl Delivery {
     }
 }
 
-/// One queue per local conversation. Its messages stay in order, and an agent's long turn
-/// does not hold up the other conversations.
+type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// One queue per local conversation. Its work stays in order, and an agent's long turn does not
+/// hold up the other conversations.
 #[derive(Default)]
-pub struct Lanes(Mutex<HashMap<Session, mpsc::Sender<Delivery>>>);
+pub struct Lanes(Mutex<HashMap<Session, mpsc::Sender<Job>>>);
 
 impl Lanes {
-    pub fn push(&self, delivery: Delivery, home: &Path, ep: &Endpoint, direct: bool) -> Result<()> {
+    pub fn push(
+        &self,
+        conversation: Session,
+        job: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
         self.0
             .lock()
             .unwrap()
-            .entry(delivery.link.conversation())
-            .or_insert_with(|| worker(home.to_owned(), ep.clone(), direct))
-            .try_send(delivery)
+            .entry(conversation)
+            .or_insert_with(|| {
+                let (tx, mut rx) = mpsc::channel::<Job>(32);
+                tokio::spawn(async move {
+                    while let Some(job) = rx.recv().await {
+                        job.await;
+                    }
+                });
+                tx
+            })
+            .try_send(Box::pin(job))
             .map_err(|_| anyhow::anyhow!("link delivery queue full"))
     }
-}
-
-fn worker(home: PathBuf, ep: Endpoint, direct: bool) -> mpsc::Sender<Delivery> {
-    let (tx, mut rx) = mpsc::channel::<Delivery>(32);
-    tokio::spawn(async move {
-        while let Some(delivery) = rx.recv().await {
-            let turn = delivery.run(&home, &ep, direct);
-            if !matches!(timeout(Duration::from_secs(180), turn).await, Ok(Ok(()))) {
-                let note = format!(
-                    "[agtalk delivery failed: {} / {}. Review before retrying.]\n{}",
-                    delivery.name,
-                    delivery.msg.channel.as_deref().unwrap_or_default(),
-                    delivery.msg.text
-                );
-                if Target::Inbox(home.join("inbox"))
-                    .deliver(&delivery.name, &note)
-                    .await
-                    .is_err()
-                {
-                    eprintln!("Could not save failed delivery");
-                }
-            }
-        }
-    });
-    tx
 }

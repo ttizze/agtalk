@@ -1,5 +1,5 @@
 use crate::{FRAME_LIMIT, book, connect_local, link, send_frame};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, endpoint::Connection};
 use serde_json::Value;
 use std::{
@@ -12,25 +12,29 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc, time::timeout};
 
+/// A contact by name and ID. One that was removed and registered again under another name does
+/// not return to the chat that was opened for the old one.
+type Contact = (String, EndpointId);
+
 #[derive(Default)]
-pub struct Chats(Mutex<HashMap<EndpointId, Connection>>);
+pub struct Chats(Mutex<HashMap<Contact, Connection>>);
 
 impl Chats {
-    pub fn attach(&self, peer: EndpointId, conn: Connection) -> Result<()> {
+    pub fn attach(&self, contact: Contact, conn: Connection) -> Result<()> {
         let mut sessions = self.0.lock().unwrap();
         sessions.retain(|_, c| c.close_reason().is_none());
         ensure!(
-            !sessions.contains_key(&peer),
+            !sessions.contains_key(&contact),
             "a chat is already receiving this contact"
         );
-        sessions.insert(peer, conn);
+        sessions.insert(contact, conn);
         Ok(())
     }
-    pub fn active(&self, peer: EndpointId) -> Option<Connection> {
+    pub fn active(&self, contact: &Contact) -> Option<Connection> {
         self.0
             .lock()
             .unwrap()
-            .get(&peer)
+            .get(contact)
             .filter(|c| c.close_reason().is_none())
             .cloned()
     }
@@ -131,7 +135,7 @@ impl Agent {
                 ),
             };
             if let Some(id) = id.and_then(Value::as_str) {
-                ensure!(book::valid_name(id), "invalid session ID");
+                ensure!(link::valid_session(id), "invalid session ID");
                 session = Some(id.to_owned());
             }
             if let Some(text) = text.and_then(Value::as_str) {
@@ -160,12 +164,17 @@ impl Agent {
             .write_all(text.as_bytes())
             .await?;
         let output = child.wait_with_output().await?;
-        ensure!(
-            output.status.success(),
-            "agent exited with {}",
-            output.status
-        );
-        self.response(&output.stdout)
+        let response = self.response(&output.stdout);
+        if !output.status.success() {
+            // The agent explains itself in its answer, for example that its login has expired.
+            let answer = response.map(|(_, text)| text).unwrap_or_default();
+            bail!(
+                "agent exited with {}. {}",
+                output.status,
+                answer.lines().next().unwrap_or_default()
+            );
+        }
+        response
     }
 }
 
@@ -173,8 +182,9 @@ async fn pump(conn: Connection, queue: mpsc::Sender<String>) -> Result<()> {
     loop {
         let (mut tx, mut rx) = conn.accept_bi().await?;
         let text = String::from_utf8(rx.read_to_end(FRAME_LIMIT).await?)?;
-        queue.try_send(text).context("chat queue full or closed")?;
-        tx.write_all(b"ok").await?;
+        // A full queue rejects this message only. The accepted ones still wait for their turn.
+        let accepted = queue.try_send(text).is_ok();
+        tx.write_all(if accepted { b"ok" } else { b"full" }).await?;
         tx.finish()?;
     }
 }
@@ -187,16 +197,17 @@ pub async fn run(
     mut session: Option<String>,
 ) -> Result<()> {
     if let Some(s) = &session {
-        ensure!(book::valid_name(s), "invalid session ID");
+        ensure!(link::valid_session(s), "invalid session ID");
     }
-    let peer = book::load(home)?
-        .contacts
-        .get(&name)
-        .context("unknown contact")?
-        .id;
+    let contacts = book::load(home)?.contacts;
+    let contact = contacts.get(&name).context("unknown contact")?;
+    ensure!(
+        contact.links.is_empty(),
+        "messages from this contact go to the linked conversation"
+    );
     let executable = agent.executable()?;
     let (ep, conn) = connect_local(home, id).await?;
-    let attach = format!("chat {peer}");
+    let attach = format!("chat {}", contact.id);
     timeout(Duration::from_secs(5), send_frame(&conn, &attach))
         .await
         .context("no acknowledgement from listener")??;

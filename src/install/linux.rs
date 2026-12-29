@@ -1,6 +1,10 @@
 use super::{Layout, remove, replace};
 use anyhow::{Result, ensure};
-use std::{env, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 const UNIT: &str = "agtalk.service";
 fn path(layout: &Layout) -> PathBuf {
     layout.root.join(".config/systemd/user").join(UNIT)
@@ -15,6 +19,9 @@ fn systemctl(args: &[&str]) -> Result<()> {
         "systemctl {args:?} failed"
     );
     Ok(())
+}
+pub fn definition(layout: &Layout) -> Option<String> {
+    fs::read_to_string(path(layout)).ok()
 }
 pub fn check_available(layout: &Layout) -> Result<()> {
     ensure!(!path(layout).try_exists()?, "unmanaged systemd unit exists");
@@ -45,12 +52,21 @@ pub fn start(layout: &Layout, args: &[String]) -> Result<()> {
     );
     replace(&path(layout), unit.as_bytes())?;
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--now", UNIT])
+    systemctl(&["enable", UNIT])?;
+    // Unlike `start`, this also applies the new unit to a receiver that is still running.
+    systemctl(&["restart", UNIT])
 }
-pub fn stop(layout: &Layout) -> Result<()> {
+pub fn stop(layout: &Layout, _: &Path) -> Result<()> {
+    // The receiver keeps running when its unit file is lost.
+    if path(layout).try_exists()? || systemctl(&["is-active", "--quiet", UNIT]).is_ok() {
+        systemctl(&["stop", UNIT])?;
+    }
+    Ok(())
+}
+pub fn unregister(layout: &Layout) -> Result<()> {
     let file = path(layout);
     if file.try_exists()? {
-        systemctl(&["disable", "--now", UNIT])?;
+        systemctl(&["disable", UNIT])?;
         remove(&file)?;
         systemctl(&["daemon-reload"])?;
     }

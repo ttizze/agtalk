@@ -11,9 +11,10 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::time::timeout;
 
 const PREFIX: &str = "agtalk://invite/";
 const PAIR_TIMEOUT: u64 = 35;
@@ -65,7 +66,7 @@ pub struct Pending {
     until: u64,
     link: Link,
     stage: Stage,
-    peer: Option<EndpointId>,
+    pub peer: Option<EndpointId>,
     port: u16,
 }
 #[derive(Serialize, Deserialize)]
@@ -85,14 +86,16 @@ fn channel(token: &[u8; 16]) -> String {
 fn fingerprint(id: EndpointId) -> String {
     id.to_string()[..12].to_owned()
 }
-fn address(id: EndpointId, port: u16) -> String {
-    if port == 0 {
-        id.to_string()
-    } else {
-        format!("{id}@127.0.0.1:{port}")
-    }
-}
 impl Pending {
+    /// Whether it can still complete. An approval that is waiting on the listener may be
+    /// acknowledged shortly after its expiry.
+    pub fn open(&self) -> bool {
+        now().is_ok_and(|time| {
+            self.until > time
+                || (self.stage == Stage::Approving
+                    && time.saturating_sub(self.until) < PAIR_TIMEOUT)
+        })
+    }
     fn check(&self, event: i32, peer: EndpointId, next: i32) -> Result<()> {
         let step: i32 = decide(
             "transition",
@@ -112,12 +115,13 @@ impl Pending {
     }
     fn connect(self, state: &mut State, own: EndpointId, name: String) -> Result<()> {
         let peer = self.peer.context("missing peer")?;
+        let address = (self.port != 0).then(|| ([127, 0, 0, 1], self.port).into());
         self.link.connect(
             &mut state.contacts,
             own,
             name,
             channel(&self.token),
-            Some(&address(peer, self.port)),
+            Some((peer, address)),
         )
     }
 }
@@ -166,13 +170,7 @@ impl Action {
                 };
                 let token = pending.token;
                 book::update(home, |s| {
-                    // Another invitation must not discard a pending ACK while
-                    // the original approval is waiting on the listener.
-                    s.pending.retain(|_, p| {
-                        p.until > time
-                            || (p.stage == Stage::Approving
-                                && time.saturating_sub(p.until) < PAIR_TIMEOUT)
-                    });
+                    s.pending.retain(|_, p| p.open());
                     ensure!(
                         !s.pending.contains_key(&name)
                             && !s.pending.values().any(|p| p.token == pending.token),
@@ -285,17 +283,56 @@ pub async fn forward(home: &Path, ep: &Endpoint, direct: bool, name: &str) -> Re
     send(ep, addr, &format!("pair {}", serde_json::to_string(&msg)?)).await
 }
 
+/// Tells the conversation that owns an invitation what happened to it.
+#[derive(Clone)]
+pub struct Notice {
+    name: String,
+    pub link: Link,
+    text: String,
+    token: [u8; 16],
+    connected: bool,
+}
+
+impl Notice {
+    /// The request may have ended while other work was running.
+    fn outdated(&self, home: &Path) -> Result<bool> {
+        let state = book::load(home)?;
+        Ok(if self.connected {
+            let contact = state.contacts.get(&self.name);
+            !contact.is_some_and(|c| c.links.contains_key(&channel(&self.token)))
+        } else {
+            let request = state.pending.get(&self.name);
+            !request.is_some_and(|p| p.token == self.token && p.stage == Stage::Claimed && p.open())
+        })
+    }
+    pub async fn run(self, home: PathBuf) {
+        if self.outdated(&home).unwrap_or_default() {
+            return;
+        }
+        let turn = self.link.dispatch(&self.name, &self.text, false);
+        if !matches!(timeout(Duration::from_secs(90), turn).await, Ok(Ok(_))) {
+            self.save(&home).await;
+        }
+    }
+    pub async fn save(&self, home: &Path) {
+        let inbox = crate::Target::Inbox(home.join("inbox"));
+        if let Err(e) = inbox.deliver(&self.name, &self.text).await {
+            eprintln!("Could not save a notice: {e}");
+        }
+    }
+}
+
 pub fn receive(
     home: &Path,
     own: EndpointId,
     peer: EndpointId,
     direct: bool,
     body: &str,
-) -> Result<()> {
+) -> Result<Option<Notice>> {
     let packet: Packet =
         serde_json::from_str(body).map_err(|_| anyhow::anyhow!("invalid invitation"))?;
     ensure!(peer != own, "invalid request");
-    let note = book::update(home, |s| {
+    book::update(home, |s| {
         let Some((name, p)) = s.pending.iter_mut().find(|(_, p)| p.token == packet.token) else {
             // A lost acknowledgement may cause the same authenticated approval to arrive twice.
             ensure!(packet.accept, "unknown invitation");
@@ -310,7 +347,7 @@ pub fn receive(
         };
         let name = name.clone();
         let link = p.link.clone();
-        let note = if packet.accept {
+        let text = if packet.accept {
             p.check(3, peer, 5)?;
             let mut p = s.pending.remove(&name).unwrap();
             if !direct {
@@ -335,22 +372,12 @@ pub fn receive(
                 fingerprint(peer)
             )
         };
-        Ok(Some((name, link, note)))
-    })?;
-    if let Some((name, link, note)) = note {
-        let path = home.join("inbox");
-        tokio::spawn(async move {
-            if !matches!(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(90),
-                    link.dispatch(&name, &note, false)
-                )
-                .await,
-                Ok(Ok(_))
-            ) {
-                let _ = crate::Target::Inbox(path).deliver(&name, &note).await;
-            }
-        });
-    }
-    Ok(())
+        Ok(Some(Notice {
+            name,
+            link,
+            text,
+            token: packet.token,
+            connected: packet.accept,
+        }))
+    })
 }

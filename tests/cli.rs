@@ -7,6 +7,9 @@ use std::{
 };
 use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_agtalk");
+/// T3 gives imported threads an ID of this form.
+#[cfg(unix)]
+const GUEST: &str = "thread:import:0f1e%3A2d";
 
 struct Device {
     dir: TempDir,
@@ -105,7 +108,7 @@ impl Device {
     fn join(&self, code: &str) -> bool {
         use std::io::Write;
         let mut child = self
-            .thread("guest")
+            .thread(GUEST)
             .args(["join", "alice"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -239,10 +242,15 @@ fn reply_token(received: &str) -> String {
 fn standalone_recipient_can_reply_to_t3() {
     let [t3, standalone] = devices();
     t3.script("mock", r#"[ "$3" = source ] && cat > delivered"#);
-    let _a = t3.start();
     let _b = standalone.start();
     t3.ok(&["add", "田中", &standalone.address()]);
     standalone.ok(&["add", "alice", &t3.address()]);
+    // Only a delivered message decides where the contact's own messages arrive.
+    let elsewhere = |text: &str| rejected(t3.thread("elsewhere").args(["send", "田中", text]));
+    elsewhere("while the listener is stopped");
+    let _a = t3.start();
+    elsewhere(" ");
+    assert!(t3.ok(&["contacts"]).ends_with("unbound"));
     success(t3.thread("source").args(["send", "田中", "届きましたか？"]));
     let inbox = standalone.ok(&["inbox"]);
     assert!(inbox.ends_with("届きましたか？"));
@@ -323,6 +331,56 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn a_busy_chat_keeps_what_it_accepted_and_only_its_own_contact() {
+    use std::io::{BufRead, BufReader};
+    let [a, b] = devices();
+    b.script("mock", r#"cat >> "$3""#);
+    b.script(
+        "claude",
+        r#"
+while [ -e "$0" ] && [ ! -e release ]; do sleep 0.02; done
+cat >> heard
+echo '{"session_id":"saved","result":"done"}'
+"#,
+    );
+    let _first = a.start();
+    let _second = b.start();
+    a.ok(&["add", "bob", &b.address()]);
+    b.ok(&["add", "alice", &a.address()]);
+    let mut chat = Running(
+        b.cli()
+            .args(["chat", "claude", "alice"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let output = BufReader::new(chat.0.stdout.take().unwrap());
+    let mut lines = output.lines().map_while(Result::ok);
+    assert!(lines.next().unwrap().starts_with("Listening to alice"));
+    let mut accepted = 0;
+    let mut send = || {
+        let text = format!("message {accepted}.");
+        let sent = a.cli().args(["send", "bob", &text]).output().unwrap();
+        accepted += sent.status.success() as usize;
+        sent.status.success() && accepted < 64
+    };
+    while send() {}
+    assert!((2..64).contains(&accepted), "{accepted}");
+    fs::write(b.dir.path().join("release"), "").unwrap();
+    let answers = lines.filter(|line| line == "done").take(accepted);
+    assert_eq!(answers.count(), accepted);
+    let heard = b.read("heard");
+    assert!((0..accepted).all(|i| heard.contains(&format!("message {i}."))));
+    // The same person, registered again for another conversation, is not this chat's contact.
+    b.ok(&["remove", "alice"]);
+    success(b.thread("fresh").args(["add", "again", &a.address()]));
+    a.ok(&["send", "bob", "for the new thread"]);
+    assert!(b.read("fresh").contains("for the new thread"));
+}
+
+#[cfg(unix)]
+#[test]
 fn persistent_links_keep_disclosure_rules_local_to_each_thread() {
     let [a, b] = devices();
     a.script("mock", r#"cat >> "$3""#);
@@ -330,7 +388,9 @@ fn persistent_links_keep_disclosure_rules_local_to_each_thread() {
         "claude",
         r#"
 for last in "$@"; do :; done
-cat >> "$last"
+text=$(cat)
+echo "$text" >> "$last"
+case "$text" in *broken*) echo '{"is_error":true,"result":"login expired"}'; exit 1 ;; esac
 printf '{"session_id":"%s","result":"{\\"reply\\":\\"Friday\\"}"}\n' "$last"
 "#,
     );
@@ -351,6 +411,7 @@ printf '{"session_id":"%s","result":"{\\"reply\\":\\"Friday\\"}"}\n' "$last"
     assert!(success(there("contract").args(["scope", "alice"])).contains("approval required"));
     rejected(there("other").args(["scope", "alice", "--clear"]));
     rejected(there("contract").args(["scope", "alice", "--channel", "api", "--clear"]));
+    rejected(b.cli().args(["chat", "claude", "alice"]));
     let _first = a.start();
     let _second = b.start();
     a.ok(&["start"]);
@@ -367,6 +428,8 @@ printf '{"session_id":"%s","result":"{\\"reply\\":\\"Friday\\"}"}\n' "$last"
     success(a.thread("dev").args(["send", "田中", "again?"]));
     assert!(b.wait("backend", "again?").contains("No automatic sharing"));
     assert!(!a.dir.path().join("biz").exists());
+    success(a.thread("dev").args(["send", "田中", "broken"]));
+    assert!(b.wait("inbox", "broken").contains("login expired"));
     success(there("contract").args(["unlink", "alice"]));
     rejected(a.thread("biz").args(["send", "田中", "blocked"]));
     assert!(success(there("backend").args(["scope", "alice"])).contains("approval required"));
@@ -375,17 +438,18 @@ printf '{"session_id":"%s","result":"{\\"reply\\":\\"Friday\\"}"}\n' "$last"
 #[cfg(unix)]
 #[test]
 fn a_long_turn_holds_up_only_its_own_conversation() {
-    let [a, b] = devices();
+    let [a, b, c] = devices();
     b.script("mock", r#"cat >> "$3""#);
     b.script(
         "claude",
         r#"
 for last in "$@"; do :; done
 cat >> turns
-while [ ! -e release ]; do sleep 0.02; done
+while [ -e "$0" ] && [ ! -e release ]; do sleep 0.02; done
 printf '{"session_id":"%s","result":"done"}\n' "$last"
 "#,
     );
+    a.ok(&["add", "bob", &b.id]);
     for (label, local) in [("slow", "one"), ("quick", "two")] {
         success(
             a.thread(local)
@@ -393,27 +457,33 @@ printf '{"session_id":"%s","result":"done"}\n' "$last"
         );
     }
     // Claude Code exports this variable to the commands it runs.
-    success(b.cli().env("CLAUDE_CODE_SESSION_ID", "busy").args([
-        "link",
-        "alice",
-        &a.address(),
-        "--channel",
-        "slow",
-    ]));
+    let busy = |args: &[&str]| success(b.cli().env("CLAUDE_CODE_SESSION_ID", "busy").args(args));
+    busy(&["link", "alice", &a.address(), "--channel", "slow"]);
     success(
         b.thread("idle")
             .args(["link", "alice", &a.address(), "--channel", "quick"]),
     );
     let _first = a.start();
     let _second = b.start();
+    let _third = c.start();
     success(a.thread("one").args(["send", "bob", "first"]));
     b.wait("turns", "first");
     success(a.thread("one").args(["send", "bob", "second"]));
     success(a.thread("two").args(["send", "bob", "hello"]));
     b.wait("idle", "hello");
     assert!(!b.read("turns").contains("second"));
+    // A request that is cancelled before its turn comes is not announced any more.
+    assert!(c.join(&busy(&["invite", "carol"])));
+    busy(&["cancel", "carol"]);
+    success(c.thread(GUEST).args(["cancel", "alice"]));
+    // While the queue is full, announcements wait in the inbox.
+    let third = || a.thread("one").args(["send", "bob", "third"]).output();
+    while third().unwrap().status.success() {}
+    assert!(c.join(&busy(&["invite", "dave"])));
+    b.wait("inbox", "invitation dave");
     fs::write(b.dir.path().join("release"), "").unwrap();
-    b.wait("turns", "second");
+    let turns = b.wait("turns", "third");
+    assert!(turns.contains("second") && !turns.contains("Connection request"));
 }
 
 #[cfg(unix)]
@@ -473,7 +543,14 @@ echo '{"session_id":"design","response":"{\"reply\":\"approved summary\"}"}'
 fn invite_binds_only_after_local_approval() {
     let [a, b, c] = devices();
     for d in [&a, &b, &c] {
-        d.script("mock", r#"cat >> "$3""#);
+        d.script(
+            "mock",
+            r#"
+text=$(cat)
+case "$text" in *"now connected"*) sleep 0.3 ;; esac
+echo "$text" >> "$3"
+"#,
+        );
     }
     let first = a.start();
     let _second = b.start();
@@ -486,7 +563,8 @@ fn invite_binds_only_after_local_approval() {
     );
     assert!(b.join(&code));
     assert!(!c.join(&code));
-    run(&c, "guest", &["cancel", "alice"]);
+    run(&c, GUEST, &["cancel", "alice"]);
+    rejected(b.cli().args(["add", "someone", &a.address()]));
     assert!(a.ok(&["contacts"]).is_empty() && b.ok(&["contacts"]).is_empty());
     rejected(b.cli().args(["send", "alice", "premature"]));
     let fp = &b.id[..12];
@@ -501,14 +579,16 @@ fn invite_binds_only_after_local_approval() {
     assert!(!c.join(&code));
     assert!(run(&a, "owner", &["requests"]).is_empty());
     assert!(run(&a, "owner", &["scope", "bob"]).contains("release dates only"));
-    assert!(run(&b, "guest", &["scope", "alice"]).contains("approval required"));
-    run(&b, "guest", &["send", "alice", "test after approval"]);
+    assert!(run(&b, GUEST, &["scope", "alice"]).contains("approval required"));
+    run(&b, GUEST, &["send", "alice", "test after approval"]);
     run(&a, "owner", &["send", "bob", "confirmed", "--answer"]);
     let owner = a.wait("owner", "test after approval");
-    let guest = b.wait("guest", "confirmed");
+    let guest = b.wait(GUEST, "confirmed");
     assert!(!owner.contains(&code) && !guest.contains(&code));
     assert!(!guest.contains("release dates only"));
-    run(&c, "guest", &["cancel", "alice"]);
+    let (before, _) = guest.split_once("confirmed").unwrap();
+    assert!(before.contains("now connected"));
+    run(&c, GUEST, &["cancel", "alice"]);
     let revoked = run(&a, "owner", &["invite", "carol"]);
     run(&a, "owner", &["cancel", "carol"]);
     assert!(!c.join(&revoked));
@@ -524,7 +604,7 @@ fn reissue_after_guest_cancelled_before_approval() {
     let approve = ["approve", "bob", &b.id[..12]];
     let code = success(owner().args(["invite", "bob"]));
     assert!(b.join(&code));
-    success(b.thread("guest").args(["cancel", "alice"]));
+    success(b.thread(GUEST).args(["cancel", "alice"]));
     assert!(rejected(owner().args(approve)).contains("issue a new invitation"));
     assert!(a.ok(&["contacts"]).is_empty() && b.ok(&["contacts"]).is_empty());
     assert!(success(owner().arg("requests")).is_empty());

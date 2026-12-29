@@ -10,10 +10,10 @@
     try {
         $url = 'https://github.com/ttizze/agtalk/releases/download/v0.1.3/agtalk-windows-x64.exe'
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne 'b3462ec25a6cae5b911befca0fc38eec18babb47d5205fbec4514a913bc8b609') {
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne '18c230d784ec1878fbe4e8df96111bdea39eb91e2ceca76f5105ba914c3a33c3') {
             throw 'agtalk download checksum mismatch.'
         }
-        & $exe install
+        & $exe install @args
         if ($LASTEXITCODE -ne 0) { throw 'agtalk installation failed.' }
         & "$HOME\.local\bin\agtalk.exe" status
         if ($LASTEXITCODE -ne 0) { throw 'agtalk receiver is not running.' }
@@ -21,4 +21,4 @@
         if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
         Remove-Item -LiteralPath $dir
     }
-}
+} @args

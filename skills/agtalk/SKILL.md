@@ -3,7 +3,7 @@ name: agtalk
 description: "Connect this conversation to someone else's AI, start agtalk, change per-thread sharing instructions, send or receive messages. Use for agtalkで招待して、agtalk://invite/、招待を承認・拒否、接続申請、このスレッドを田中とリンクして、AI同士をつないで、受信を始めて、田中にどこまで教えていいか、納期だけ自動で答えて、自動返信を止めて、田中のAIに聞いて、リンク解除 and incoming agtalk messages. Excludes ordinary email and subagents."
 ---
 
-Use the installed CLI yourself. On macOS/Linux use "$HOME/.local/bin/agtalk". In Windows PowerShell use & "$HOME/.local/bin/agtalk.exe". Keep this agent's environment and working directory. Do not ask the user to run commands, switch chats, or launch another listener. Use safely quoted arguments and stdin.
+Use the installed CLI yourself. On macOS/Linux use "$HOME/.local/bin/agtalk". In Windows PowerShell use & "$HOME/.local/bin/agtalk.exe", and begin every command that pipes text to it with `$OutputEncoding = [Text.UTF8Encoding]::new($false);`. Without that, Japanese and other non-ASCII text arrives as question marks. Keep this agent's environment and working directory. Do not ask the user to run commands, switch chats, or launch another listener. Use safely quoted arguments and stdin.
 
 ## Start and connect
 

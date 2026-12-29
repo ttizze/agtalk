@@ -1,6 +1,10 @@
 use super::{Layout, remove, replace};
 use anyhow::{Context, Result, ensure};
-use std::{env, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const LABEL: &str = "app.agtalk.receiver";
 fn path(layout: &Layout) -> PathBuf {
@@ -23,6 +27,9 @@ fn loaded() -> Result<bool> {
         .output()?
         .status
         .success())
+}
+pub fn definition(layout: &Layout) -> Option<String> {
+    fs::read_to_string(path(layout)).ok()
 }
 pub fn check_available(layout: &Layout) -> Result<()> {
     ensure!(
@@ -55,7 +62,7 @@ pub fn start(layout: &Layout, args: &[String]) -> Result<()> {
     );
     Ok(())
 }
-pub fn stop(layout: &Layout) -> Result<()> {
+pub fn stop(layout: &Layout, _: &Path) -> Result<()> {
     let file = path(layout);
     if file.try_exists()? && loaded()? {
         let config: serde_json::Value = plist::from_file(&file)?;
@@ -73,7 +80,10 @@ pub fn stop(layout: &Layout) -> Result<()> {
             "launchctl bootout failed"
         );
     }
-    remove(&file)
+    Ok(())
+}
+pub fn unregister(layout: &Layout) -> Result<()> {
+    remove(&path(layout))
 }
 
 pub fn wake(layout: &Layout) -> Result<()> {
