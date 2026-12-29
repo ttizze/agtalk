@@ -16,6 +16,7 @@ use std::{
 };
 
 const PREFIX: &str = "agtalk://invite/";
+const PAIR_TIMEOUT: u64 = 35;
 #[derive(clap::Subcommand)]
 pub enum Action {
     /// Issue a single-use invitation for this conversation.
@@ -156,7 +157,13 @@ impl Action {
                 };
                 let token = pending.token;
                 book::update(home, |s| {
-                    s.pending.retain(|_, p| p.until > time);
+                    // Another invitation must not discard a pending ACK while
+                    // the original approval is waiting on the listener.
+                    s.pending.retain(|_, p| {
+                        p.until > time
+                            || (p.stage == Stage::Approving
+                                && time.saturating_sub(p.until) < PAIR_TIMEOUT)
+                    });
                     ensure!(
                         !s.pending.contains_key(&name)
                             && !s.pending.values().any(|p| p.token == pending.token),
@@ -176,7 +183,7 @@ impl Action {
                     Ok(())
                 })?;
                 if joining {
-                    control(home, own, &format!("pair {name}"), 35)
+                    control(home, own, &format!("pair {name}"), PAIR_TIMEOUT)
                         .await
                         .context("request not confirmed; check requests or cancel")?;
                     println!("Waiting for approval. Fingerprint {}", fingerprint(own));
@@ -212,7 +219,7 @@ impl Action {
                 name,
                 fingerprint: expected,
             } => {
-                let token = book::update(home, |s| {
+                let (token, peer) = book::update(home, |s| {
                     let p = s.pending.get_mut(&name).context("unknown request")?;
                     let id = p.peer.context("no claim yet")?;
                     ensure!(
@@ -225,15 +232,15 @@ impl Action {
                     );
                     p.check(2, id, Stage::Approving as i32)?;
                     p.stage = Stage::Approving;
-                    Ok(p.token)
+                    Ok((p.token, id))
                 })?;
-                control(home, own, &format!("pair {name}"), 35)
+                control(home, own, &format!("pair {name}"), PAIR_TIMEOUT)
                     .await
                     .context("approval not confirmed; retry approve when peer is online")?;
                 book::update(home, |s| {
                     let p = s.pending.remove(&name).context("unknown request")?;
                     ensure!(p.token == token, "request changed");
-                    p.check(4, p.peer.context("missing peer")?, 5)?;
+                    p.check(4, peer, 5)?;
                     p.connect(s, own, name)
                 })?;
                 println!("Connected");

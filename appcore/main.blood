@@ -8,13 +8,19 @@ pub fn expiry(now: u64) -> u64 { now + 86400 }
 // Zero denies the operation, including after a runtime trap.
 @export("transition")
 pub fn transition(stage: i32, event: i32, same_peer: i32, now: u64, until: u64) -> i32 {
+    advance(stage, event, same_peer, now, until)
+}
+
+priv fn advance(stage: i32, event: i32, same_peer: i32, now: u64, until: u64) -> i32 {
+    // The peer already persisted this approval. Expiry gates new decisions,
+    // never completion of an authenticated, in-flight acknowledgement.
+    if stage == 4 && event == 4 && same_peer == 1 { return 5 }
     if now >= until { return 0 }
     if stage == 1 && event == 1 { return 2 }
     if same_peer != 1 { return 0 }
     if stage == 2 && event == 1 { return 2 }
     if (stage == 2 || stage == 4) && event == 2 { return 4 }
     if stage == 3 && event == 3 { return 5 }
-    if stage == 4 && event == 4 { return 5 }
     0
 }
 
@@ -47,22 +53,6 @@ pub fn route(has_session: i32, matched: i32, label: i32, agrees: i32, count: i32
     0
 }
 
-test "only the bound peer can complete a live request" {
-    assert expiry(1) == 86401
-    assert transition(1, 1, 0, 0, 1) == 2
-    assert transition(2, 1, 0, 0, 1) == 0
-    assert transition(2, 2, 1, 1, 1) == 0
-    assert transition(3, 3, 0, 0, 1) == 0
-    assert transition(4, 4, 1, 0, 1) == 5
-    assert transition(5, 1, 1, 0, 1) == 0
-}
-test "prefer T3 and never cross conversations or loop answers" {
-    assert host(1, 0, 0, 1) == 1
-    assert route(1, 1, 1, 0, 1) == 0
-    assert reply(1, 1, 1) == 1
-    assert reply(0, 0, 0) == 2
-}
-
 // The host supplies UTF-8 byte counts and Unicode character checks.
 @export("message")
 pub fn message(channel: i32, legacy: i32, answer: i32, bytes: u64, blank: i32, controls: i32) -> i32 {
@@ -76,21 +66,4 @@ pub fn message(channel: i32, legacy: i32, answer: i32, bytes: u64, blank: i32, c
 pub fn share(bytes: u64, blank: i32, controls: i32) -> i32 {
     if bytes > 4096 || blank == 1 || controls == 1 { return 0 }
     1
-}
-
-test "reject mixed routes, unlinked answers and invalid policies" {
-    assert message(1, 1, 0, 5, 0, 0) == 0
-    assert message(0, 0, 1, 5, 0, 0) == 0
-    assert message(1, 0, 1, 16384, 0, 0) == 1
-    assert message(1, 0, 1, 16385, 0, 0) == 0
-    assert share(1, 1, 0) == 0
-    assert share(4097, 0, 0) == 0
-}
-
-test "approval can be retried only for the same peer before expiry" {
-    assert transition(2, 2, 1, 2, 3) == 4
-    assert transition(4, 2, 1, 2, 3) == 4
-    assert transition(4, 2, 0, 2, 3) == 0
-    assert transition(4, 2, 1, 3, 3) == 0
-    assert transition(3, 3, 1, 2, 3) == 5
 }

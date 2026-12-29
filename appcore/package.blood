@@ -1,5 +1,6 @@
 Package {
     name: "appcore"
-    version: "0.1.0"
+    version: "0.1.1"
+    test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi { symbols: ["expiry", "transition", "reply", "host", "route", "message", "share"] }
 }
