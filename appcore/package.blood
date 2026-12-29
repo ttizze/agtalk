@@ -1,0 +1,5 @@
+Package {
+    name: "appcore"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["expiry", "transition", "reply", "host", "route", "message", "share"] }
+}

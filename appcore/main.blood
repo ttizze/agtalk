@@ -1,0 +1,96 @@
+namespace appcore
+
+@export("expiry")
+pub fn expiry(now: u64) -> u64 { now + 86400 }
+
+// Stages: 1 issued, 2 claimed, 3 joining, 4 approving, 5 connected.
+// Events: 1 claim, 2 local approval, 3 remote acceptance, 4 acknowledgement.
+// Zero denies the operation, including after a runtime trap.
+@export("transition")
+pub fn transition(stage: i32, event: i32, same_peer: i32, now: u64, until: u64) -> i32 {
+    if now >= until { return 0 }
+    if stage == 1 && event == 1 { return 2 }
+    if same_peer != 1 { return 0 }
+    if stage == 2 && event == 1 { return 2 }
+    if (stage == 2 || stage == 4) && event == 2 { return 4 }
+    if stage == 3 && event == 3 { return 5 }
+    if stage == 4 && event == 4 { return 5 }
+    0
+}
+
+// An answer terminates the exchange. A request needs a local grant.
+@export("reply")
+pub fn reply(answer: i32, grant: i32, native: i32) -> i32 {
+    if answer == 1 { return 1 }
+    if grant == 0 { return 2 }
+    if native == 1 { return 3 }
+    4
+}
+
+@export("host")
+pub fn host(t3: i32, claude: i32, gemini: i32, codex: i32) -> i32 {
+    if t3 == 1 { return 1 }
+    if claude == 1 { return 2 }
+    if gemini == 1 { return 3 }
+    if codex == 1 { return 4 }
+    0
+}
+
+@export("route")
+pub fn route(has_session: i32, matched: i32, label: i32, agrees: i32, count: i32) -> i32 {
+    if has_session == 1 {
+        if matched == 1 && (label == 0 || agrees == 1) { return 1 }
+        return 0
+    }
+    if label == 1 { return 2 }
+    if count == 1 { return 3 }
+    0
+}
+
+test "only the bound peer can complete a live request" {
+    assert expiry(1) == 86401
+    assert transition(1, 1, 0, 0, 1) == 2
+    assert transition(2, 1, 0, 0, 1) == 0
+    assert transition(2, 2, 1, 1, 1) == 0
+    assert transition(3, 3, 0, 0, 1) == 0
+    assert transition(4, 4, 1, 0, 1) == 5
+    assert transition(5, 1, 1, 0, 1) == 0
+}
+test "prefer T3 and never cross conversations or loop answers" {
+    assert host(1, 0, 0, 1) == 1
+    assert route(1, 1, 1, 0, 1) == 0
+    assert reply(1, 1, 1) == 1
+    assert reply(0, 0, 0) == 2
+}
+
+// The host supplies UTF-8 byte counts and Unicode character checks.
+@export("message")
+pub fn message(channel: i32, legacy: i32, answer: i32, bytes: u64, blank: i32, controls: i32) -> i32 {
+    if bytes > 16384 || blank == 1 || controls == 1 { return 0 }
+    if channel == 1 && legacy == 1 { return 0 }
+    if channel == 0 && answer == 1 { return 0 }
+    1
+}
+
+@export("share")
+pub fn share(bytes: u64, blank: i32, controls: i32) -> i32 {
+    if bytes > 4096 || blank == 1 || controls == 1 { return 0 }
+    1
+}
+
+test "reject mixed routes, unlinked answers and invalid policies" {
+    assert message(1, 1, 0, 5, 0, 0) == 0
+    assert message(0, 0, 1, 5, 0, 0) == 0
+    assert message(1, 0, 1, 16384, 0, 0) == 1
+    assert message(1, 0, 1, 16385, 0, 0) == 0
+    assert share(1, 1, 0) == 0
+    assert share(4097, 0, 0) == 0
+}
+
+test "approval can be retried only for the same peer before expiry" {
+    assert transition(2, 2, 1, 2, 3) == 4
+    assert transition(4, 2, 1, 2, 3) == 4
+    assert transition(4, 2, 0, 2, 3) == 0
+    assert transition(4, 2, 1, 3, 3) == 0
+    assert transition(3, 3, 1, 2, 3) == 5
+}

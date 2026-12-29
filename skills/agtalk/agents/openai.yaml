@@ -1,0 +1,3 @@
+interface:
+  display_name: "agtalk"
+  short_description: "今のスレッドから相手のAIに連絡し、同じ会話で返事を受け取る"

@@ -1,0 +1,158 @@
+use anyhow::{Context, Result, ensure};
+use iroh::{EndpointAddr, EndpointId};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, io, net::SocketAddr, path::Path};
+use tempfile::NamedTempFile;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct State {
+    #[serde(
+        default,
+        rename = "#invites",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub pending: BTreeMap<String, crate::invite::Pending>,
+    #[serde(flatten)]
+    pub contacts: Book,
+}
+
+pub type Book = BTreeMap<String, Contact>;
+
+#[derive(Serialize, Deserialize)]
+pub struct Contact {
+    pub id: EndpointId,
+    #[serde(default)]
+    pub links: BTreeMap<String, crate::link::Link>,
+    address: Option<SocketAddr>,
+    pub default_thread: Option<String>,
+    threads: BTreeMap<String, String>,
+}
+
+pub fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+impl Contact {
+    pub fn clear_legacy_routes(&mut self) {
+        self.default_thread = None;
+        self.threads.clear();
+    }
+    pub fn select(
+        &self,
+        channel: Option<&str>,
+        current: Option<(Option<crate::chat::Agent>, String)>,
+    ) -> Result<String> {
+        let matched = current.as_ref().and_then(|(agent, session)| {
+            self.links.iter().find_map(|(key, l)| {
+                (l.session == *session && l.agent() == *agent).then_some(key.as_str())
+            })
+        });
+        let route: i32 = crate::core::decide(
+            "route",
+            (
+                current.is_some() as i32,
+                matched.is_some() as i32,
+                channel.is_some() as i32,
+                (channel == matched) as i32,
+                self.links.len() as i32,
+            ),
+        )?;
+        let key = match route {
+            1 => matched,
+            2 => channel.filter(|k| self.links.contains_key(*k)),
+            3 => self.links.keys().next().map(String::as_str),
+            _ => None,
+        };
+        Ok(key
+            .context("unknown or ambiguous link for this conversation")?
+            .to_owned())
+    }
+
+    pub fn addr(&self, direct: bool) -> Result<EndpointAddr> {
+        let addr = EndpointAddr::new(self.id);
+        if let Some(ip) = self.address {
+            return Ok(addr.with_ip_addr(ip));
+        }
+        ensure!(!direct, "direct mode needs a contact address");
+        Ok(addr)
+    }
+    pub fn route(&mut self, thread: String) -> String {
+        self.default_thread.get_or_insert_with(|| thread.clone());
+        self.threads
+            .entry(thread)
+            .or_insert_with(|| format!("{:032x}", rand::random::<u128>()))
+            .clone()
+    }
+
+    pub fn destination(&self, token: Option<&str>) -> Result<Option<&str>> {
+        let Some(token) = token else {
+            return Ok(self.default_thread.as_deref());
+        };
+        let thread = self
+            .threads
+            .iter()
+            .find_map(|(thread, value)| (value == token).then_some(thread.as_str()))
+            .context("unknown reply route")?;
+        Ok(Some(thread))
+    }
+}
+
+pub fn add(
+    book: &mut Book,
+    name: String,
+    target: &str,
+    own: EndpointId,
+    thread: Option<String>,
+) -> Result<()> {
+    let (id, ip) = target
+        .split_once('@')
+        .map_or((target, None), |(id, a)| (id, Some(a)));
+    let id: EndpointId = id.parse()?;
+    ensure!(
+        valid_name(&name) && id != own,
+        "invalid name or self contact"
+    );
+    ensure!(
+        !book.contains_key(&name) && !book.values().any(|p| p.id == id),
+        "name or ID already registered"
+    );
+    book.insert(
+        name,
+        Contact {
+            id,
+            links: BTreeMap::new(),
+            address: ip.map(str::parse).transpose()?,
+            default_thread: thread,
+            threads: BTreeMap::new(),
+        },
+    );
+    Ok(())
+}
+
+pub fn load(home: &Path) -> Result<State> {
+    match fs::read(home.join("contacts.json")) {
+        Ok(data) => Ok(serde_json::from_slice(&data)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn update<T>(home: &Path, change: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join("contacts.lock"))?;
+    lock.lock()?;
+    let mut book = load(home)?;
+    let result = change(&mut book)?;
+    let mut tmp = NamedTempFile::new_in(home)?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), &book)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(home.join("contacts.json"))?;
+    Ok(result)
+}
