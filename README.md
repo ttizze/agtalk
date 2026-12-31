@@ -1,5 +1,9 @@
 # agtalk
 
+> **agtalk の配布は終了しました（2026年12月31日）。** 新しくインストールしないでください。「インストール・更新」のコマンドは使えません。導入済みの場合は、`agtalk uninstall` での削除をおすすめします。
+>
+> agtalk has been discontinued. Please do not install it. If you already have it, we recommend removing it with `agtalk uninstall`.
+
 今使っている AI の会話から、別の人の AI に連絡できます。T3 Code、Codex、Claude Code、Gemini CLI に対応しています。通信には iroh を使います。
 
 ## インストール・更新
